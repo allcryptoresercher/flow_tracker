@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 
 from app.utils.logging import get_logger
 
@@ -34,6 +34,8 @@ class _QueuedMessage:
     text: str = field(compare=False)
     kwargs: dict[str, Any] = field(default_factory=dict, compare=False)
     attempts: int = field(default=0, compare=False)
+    edit_message_id: int | None = field(default=None, compare=False)
+    on_sent: Any = field(default=None, compare=False)
 
 
 class TelegramOutbox:
@@ -163,6 +165,8 @@ class TelegramOutbox:
         *,
         priority: int = PRIO_OTHER,
         drop_if_blocked: bool = True,
+        edit_message_id: int | None = None,
+        on_sent: Any = None,
         **kwargs: Any,
     ) -> bool:
         """Enqueue a message. Returns False if dropped."""
@@ -187,6 +191,8 @@ class TelegramOutbox:
                 chat_id=chat_id,
                 text=text,
                 kwargs=dict(kwargs),
+                edit_message_id=edit_message_id,
+                on_sent=on_sent,
             )
         )
         return True
@@ -218,7 +224,23 @@ class TelegramOutbox:
             return False
 
     async def _emit(self, item: _QueuedMessage) -> None:
-        await item.bot.send_message(item.chat_id, item.text, **item.kwargs)
+        if item.edit_message_id:
+            try:
+                await item.bot.edit_message_text(
+                    item.text,
+                    chat_id=item.chat_id,
+                    message_id=item.edit_message_id,
+                )
+            except TelegramBadRequest as exc:
+                if "not modified" in str(exc).lower():
+                    return
+                logger.warning("Telegram edit failed: %s", exc)
+                if item.on_sent is not None:
+                    await item.on_sent(0)
+            return
+        msg = await item.bot.send_message(item.chat_id, item.text, **item.kwargs)
+        if item.on_sent is not None and msg is not None:
+            await item.on_sent(int(msg.message_id))
 
     async def _worker(self) -> None:
         logger.info(

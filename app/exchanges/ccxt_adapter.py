@@ -57,7 +57,12 @@ class CcxtExchangeAdapter:
         self.name = name
         ccxt_id = CCXT_IDS[name]
         exchange_cls = getattr(ccxtpro, ccxt_id)
-        options: dict[str, Any] = {"defaultType": "spot"}
+        options: dict[str, Any] = {
+            "defaultType": "spot",
+            # One client per exchange. A longer ping budget avoids dropping
+            # every socket when the loop is briefly busy reconnecting.
+            "streaming": {"keepAlive": 15000, "maxPingPongMisses": 4},
+        }
         if name == "hyperliquid":
             options["defaultType"] = "spot"
         self._exchange = exchange_cls({"enableRateLimit": True, "options": options})
@@ -127,7 +132,7 @@ class CcxtExchangeAdapter:
             cost=cost,
             side=side,
             timestamp=_ms_to_dt(trade.get("timestamp")),
-            raw=trade.get("info"),
+            raw=None,
         )
 
     async def watch_trades(self, symbol: str) -> AsyncIterator[list[NormalizedTrade]]:

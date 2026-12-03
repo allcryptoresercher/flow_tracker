@@ -16,6 +16,9 @@ class Acc:
     sum_sq: float = 0.0
     trade_count: int = 0
     sell_base: float = 0.0
+    high: float | None = None
+    low: float | None = None
+    close: float | None = None
 
 
 class MinuteBook:
@@ -23,6 +26,7 @@ class MinuteBook:
         self.data: dict[tuple[str, str], dict[int, Acc]] = defaultdict(dict)
         self.dirty: set[tuple[str, str, int]] = set()
         self.last_trade: dict[tuple[str, str], float] = {}
+        self.tape: dict[tuple[str, str], dict[int, tuple[float, float, float]]] = defaultdict(dict)
 
     def add(
         self,
@@ -32,6 +36,7 @@ class MinuteBook:
         side: str,
         cost: float,
         amount: float,
+        price: float = 0.0,
     ) -> None:
         minute = int(ts) // 60 * 60
         key = (exchange, symbol)
@@ -46,6 +51,11 @@ class MinuteBook:
             acc.buy_usd += cost
         acc.sum_sq += cost * cost
         acc.trade_count += 1
+        if price > 0:
+            acc.high = price if acc.high is None else max(acc.high, price)
+            acc.low = price if acc.low is None else min(acc.low, price)
+            acc.close = price
+            self._tape(exchange, symbol, minute, acc.high, acc.low, acc.close)
         self.dirty.add((exchange, symbol, minute))
         if ts > self.last_trade.get(key, 0.0):
             self.last_trade[key] = ts
@@ -61,6 +71,9 @@ class MinuteBook:
         sum_sq: float,
         trade_count: int,
         sell_base: float,
+        high: float | None = None,
+        low: float | None = None,
+        close: float | None = None,
     ) -> None:
         key = (exchange, symbol)
         self.data[key][minute] = Acc(
@@ -69,7 +82,12 @@ class MinuteBook:
             sum_sq=sum_sq,
             trade_count=trade_count,
             sell_base=sell_base,
+            high=high,
+            low=low,
+            close=close,
         )
+        if high and low and close:
+            self._tape(exchange, symbol, minute, high, low, close)
         if trade_count:
             guess = float(minute + 59)
             now = time.time()
@@ -130,9 +148,89 @@ class MinuteBook:
         self.dirty.clear()
         return rows
 
+    def note_price(
+        self,
+        exchange: str,
+        symbol: str,
+        minute: int,
+        high: float,
+        low: float,
+        close: float,
+    ) -> None:
+        key = (exchange, symbol)
+        acc = self.data[key].get(minute)
+        if acc is None:
+            acc = Acc()
+            self.data[key][minute] = acc
+        if high > 0:
+            acc.high = high if acc.high is None else max(acc.high, high)
+        if low > 0:
+            acc.low = low if acc.low is None else min(acc.low, low)
+        if close > 0:
+            acc.close = close
+        if acc.high and acc.low and acc.close:
+            self._tape(exchange, symbol, minute, acc.high, acc.low, acc.close)
+        self.dirty.add((exchange, symbol, minute))
+
+    def _tape(self, exchange: str, symbol: str, minute: int, high: float, low: float, close: float) -> None:
+        key = (exchange, symbol)
+        prev = self.tape[key].get(minute)
+        if prev is None:
+            self.tape[key][minute] = (high, low, close)
+            return
+        self.tape[key][minute] = (max(prev[0], high), min(prev[1], low), close)
+
+    def ohlc(
+        self, exchange: str, symbol: str, start: float, end: float
+    ) -> tuple[float, float, float, float, list[float]] | None:
+        rows: list[tuple[int, tuple[float, float, float]]] = []
+        for minute, bar in self.tape.get((exchange, symbol), {}).items():
+            if minute < end and (minute + 60) > start and bar[2] > 0:
+                rows.append((minute, bar))
+        if not rows:
+            return None
+        rows.sort(key=lambda item: item[0])
+        high = max(bar[0] for _, bar in rows)
+        low = min(bar[1] for _, bar in rows)
+        closes = [bar[2] for _, bar in rows]
+        return high, low, closes[0], closes[-1], closes
+
+    def range_pcts(
+        self, exchange: str, symbol: str, window: int, now: float, *, days: int = 7
+    ) -> list[float]:
+        out: list[float] = []
+        span = days * 86400
+        cursor = now - span
+        while cursor + window <= now:
+            bar = self.ohlc(exchange, symbol, cursor, cursor + window)
+            if bar is not None and bar[1] > 0:
+                out.append((bar[0] - bar[1]) / bar[1] * 100.0)
+            cursor += window
+        return out
+
+    def candle_closes(
+        self, exchange: str, symbol: str, now: float, size: int, count: int = 2
+    ) -> list[float]:
+        aligned = int(now) // size * size
+        closes: list[float] = []
+        for i in range(count, 0, -1):
+            end = aligned - (i - 1) * size
+            bar = self.ohlc(exchange, symbol, end - size, end)
+            if bar is None:
+                return []
+            closes.append(bar[3])
+        return closes
+
     def prune(self, keep_sec: float, now: float) -> None:
         cutoff = int(now - keep_sec) // 60 * 60
         for buckets in self.data.values():
             for minute in list(buckets):
                 if minute < cutoff:
                     del buckets[minute]
+
+    def prune_tape(self, keep_sec: float, now: float) -> None:
+        cutoff = int(now - keep_sec) // 60 * 60
+        for bars in self.tape.values():
+            for minute in list(bars):
+                if minute < cutoff:
+                    del bars[minute]

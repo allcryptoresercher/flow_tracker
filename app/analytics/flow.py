@@ -21,8 +21,12 @@ TF_SEC: dict[str, int] = {
 ALERT_TFS: tuple[str, ...] = ("5m", "15m", "1h", "4h")
 CONTEXT_TFS: tuple[str, ...] = ("12h", "24h")
 ALL_TFS: tuple[str, ...] = ALERT_TFS + CONTEXT_TFS
-DEFAULT_TFS: tuple[str, ...] = ("15m", "1h", "4h")
+DEFAULT_TFS: tuple[str, ...] = ("15m", "1h", "4h", "12h", "24h")
+RANGE_TFS: tuple[str, ...] = ("15m", "1h", "4h", "24h")
+RIBBON_TFS: tuple[str, ...] = ("15m", "1h", "4h", "24h")
 LOUD_TFS: frozenset[str] = frozenset({"1h", "4h", "12h", "24h"})
+SERIES_GAP_WINDOWS = 8
+SERIES_MESSAGE_MAX_AGE = 24 * 60 * 60
 
 NEUTRAL = "NEUTRAL"
 BUYING = "BUYING"
@@ -310,6 +314,13 @@ class NotifyBlock:
     tf: str
     ex: ScopeSnap
     agg: ScopeSnap
+    kind: str = ""
+
+
+@dataclass
+class Tick:
+    alerts: list[NotifyBlock]
+    closed: list[str]
 
 
 def _snap_from_transition(tr: Transition) -> ScopeSnap:
@@ -390,15 +401,17 @@ def evaluate_watch(
     now: float,
     params: FlowParams,
     stats_fn: StatsFn,
-) -> list[NotifyBlock]:
-    """Run every due timeframe. Notifying scopes of this tick become one batch."""
-    blocks: list[NotifyBlock] = []
+) -> Tick:
+    """Update every due timeframe. Alert timeframes also yield a series signal."""
+    alerts: list[NotifyBlock] = []
+    closed: list[str] = []
     for tf in _ordered_tfs(watch.timeframes):
         st_ex = engine.scope(watch.watch_id, tf, "ex")
         st_agg = engine.scope(watch.watch_id, tf, "agg")
         if not tf_due(tf, now, watch.created_ts, st_ex.last_eval_at):
             continue
 
+        was = st_ex.state
         window = TF_SEC[tf]
         ex_stats, ex_last = stats_fn(watch.ex_venues, window, now)
         agg_stats, agg_last = stats_fn(watch.agg_venues, window, now)
@@ -420,49 +433,21 @@ def evaluate_watch(
             params=params,
             tracking_started=watch.created_ts,
         )
+        if was in (BUYING, SELLING) and st_ex.state == NEUTRAL:
+            closed.append(tf)
 
-        notifies = [t for t in (tr_ex, tr_agg) if t is not None and t.notify]
-        if not notifies or not is_alert_tf(tf) or watch.muted:
-            continue
-        last_alert = max(st_ex.last_alert_at, st_agg.last_alert_at)
-        if cooldown_blocks(last_alert, now, notifies, params.alert_cooldown_sec):
+        if not is_alert_tf(tf) or watch.muted:
             continue
 
-        st_ex.last_alert_at = now
-        st_agg.last_alert_at = now
         ex_snap = _snap_from_transition(tr_ex) if tr_ex is not None and tr_ex.notify else _snap_from_state(st_ex)
         agg_snap = _snap_from_transition(tr_agg) if tr_agg is not None and tr_agg.notify else _snap_from_state(st_agg)
-        # A non-notifying transition (into NEUTRAL) still updates the visible state.
-        if tr_ex is not None and not tr_ex.notify:
-            ex_snap = ScopeSnap(
-                changed=False,
-                old=tr_ex.new,
-                new=tr_ex.new,
-                r=tr_ex.r,
-                z=tr_ex.z,
-                delta_usd=tr_ex.delta_usd,
-                vol_usd=tr_ex.vol_usd,
-                trades=tr_ex.trade_count,
-                held_sec=0.0,
-                prev_dir_state=None,
-                prev_dir_sec=0.0,
-            )
-        if tr_agg is not None and not tr_agg.notify:
-            agg_snap = ScopeSnap(
-                changed=False,
-                old=tr_agg.new,
-                new=tr_agg.new,
-                r=tr_agg.r,
-                z=tr_agg.z,
-                delta_usd=tr_agg.delta_usd,
-                vol_usd=tr_agg.vol_usd,
-                trades=tr_agg.trade_count,
-                held_sec=0.0,
-                prev_dir_state=None,
-                prev_dir_sec=0.0,
-            )
-        blocks.append(NotifyBlock(tf=tf, ex=ex_snap, agg=agg_snap))
-    return blocks
+        if tr_ex is not None and tr_ex.notify and tr_ex.new in (BUYING, SELLING):
+            ranked = kind_rank(tr_ex.old, tr_ex.new)
+            if ranked is not None:
+                alerts.append(NotifyBlock(tf=tf, ex=ex_snap, agg=agg_snap, kind=ranked[1]))
+        elif st_ex.state in (BUYING, SELLING) and tr_ex is None:
+            alerts.append(NotifyBlock(tf=tf, ex=ex_snap, agg=agg_snap, kind="continue"))
+    return Tick(alerts=alerts, closed=closed)
 
 
 def kind_rank(old: str, new: str) -> tuple[int, str] | None:

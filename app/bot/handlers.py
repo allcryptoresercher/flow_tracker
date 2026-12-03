@@ -1,24 +1,30 @@
 from __future__ import annotations
 
-from aiogram import Bot, Dispatcher, F, Router
+from datetime import datetime
+
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BotCommand, CallbackQuery, Message, TelegramObject
-from aiogram import BaseMiddleware
 
 from app.bot.formatters import HELP
-from app.bot.keyboards import deposit_kb, exchanges_kb, options_kb, tf_kb, watch_kb
-from app.bot.states import EditSG, TrackSG
+from app.bot.keyboards import edit_kb, events_kb, exchanges_kb, options_kb, tf_kb
+from app.bot.states import PickSG, TrackSG
 from app.config import get_settings
+from app.exchanges.names import display_name
 from app.notify.pushover import send_pushover
 from app.notify.telegram_outbox import get_outbox
-from app.utils.fmt import parse_amount, parse_duration
+from app.utils.fmt import display_tz, parse_track_input
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
 router = Router()
 _hub = None
+
+TRACK_PROMPT = (
+    "Введите тикер монеты, например SOL и объем депозита в формате 15к или 15кк или 15ккк"
+)
 
 
 def set_hub(hub) -> None:
@@ -60,9 +66,8 @@ async def setup_bot_commands(bot: Bot) -> None:
             BotCommand(command="track", description="Добавить наблюдение"),
             BotCommand(command="watches", description="Список наблюдений"),
             BotCommand(command="status", description="Состояние наблюдения"),
-            BotCommand(command="untrack", description="Удалить наблюдение"),
-            BotCommand(command="tf", description="Таймфреймы наблюдения"),
-            BotCommand(command="mute", description="Заглушить наблюдение"),
+            BotCommand(command="edit", description="Изменить наблюдение"),
+            BotCommand(command="delta", description="Дельта за интервал"),
             BotCommand(command="help", description="Справка"),
         ]
     )
@@ -70,11 +75,21 @@ async def setup_bot_commands(bot: Bot) -> None:
 
 async def deliver(bot: Bot, chat_id: int, alert: dict) -> None:
     if alert.get("type") == "pushover":
-        await send_pushover(alert.get("title") or "", alert.get("text") or "", priority=1)
+        await send_pushover(
+            alert.get("title") or "",
+            alert.get("text") or "",
+            priority=int(alert.get("priority", 0)),
+        )
         return
     text = alert.get("text") or ""
     if not text:
         return
+    bind = alert.get("bind")
+
+    async def _on_sent(message_id: int) -> None:
+        if bind:
+            get_hub().bind_sent(bind, message_id)
+
     await get_outbox().send(
         bot,
         chat_id,
@@ -82,13 +97,59 @@ async def deliver(bot: Bot, chat_id: int, alert: dict) -> None:
         priority=int(alert.get("priority", 1)),
         disable_notification=bool(alert.get("silent", True)),
         drop_if_blocked=False,
+        edit_message_id=alert.get("edit_message_id"),
+        on_sent=_on_sent if bind else None,
     )
 
 
-def _id_arg(text: str | None) -> int:
-    if not text or not text.strip().lstrip("#").isdigit():
-        raise ValueError("Укажите номер наблюдения, например /status 3")
-    return int(text.strip().lstrip("#").split()[0])
+def _default_events() -> dict:
+    return {
+        "accumulation": True,
+        "start_buy": False,
+        "start_sell": False,
+        "event_tfs": ["1h", "4h"],
+    }
+
+
+def _options_text(data: dict) -> str:
+    dep = data.get("deposit")
+    dep_txt = "не задан" if not dep else _fmt_deposit(float(dep))
+    label = display_name(str(data.get("exchange") or ""))
+    return (
+        f"{data.get('coin')} · {label}\n"
+        f"Депозит: {dep_txt}\n"
+        "Pushover — алерт на устройство при начале продаж.\n"
+        "Тихий режим следит за сменой потока. Расширенный добавляет крупные сделки и реализацию. События"
+    )
+
+
+def _fmt_deposit(value: float) -> str:
+    if value >= 1_000_000_000 and value % 1_000_000_000 == 0:
+        return f"{int(value / 1_000_000_000)}ккк"
+    if value >= 1_000_000 and value % 1_000_000 == 0:
+        return f"{int(value / 1_000_000)}кк"
+    if value >= 1_000 and value % 1_000 == 0:
+        return f"{int(value / 1_000)}к"
+    return str(int(value) if value == int(value) else value)
+
+
+def _parse_when(day: str, clock: str, tz_name: str) -> datetime:
+    tz = display_tz(tz_name)
+    now = datetime.now(tz)
+    parsed = datetime.strptime(f"{day}.{now.year} {clock}", "%d.%m.%Y %H:%M").replace(tzinfo=tz)
+    return parsed
+
+
+def _parse_delta(text: str, tz_name: str) -> tuple[str, datetime, datetime]:
+    parts = text.replace("  ", " ").split()
+    if len(parts) != 5:
+        raise ValueError("Формат: SOL 01.12 20:00 02.12 08:00")
+    coin, day1, time1, day2, time2 = parts
+    start = _parse_when(day1, time1, tz_name)
+    end = _parse_when(day2, time2, tz_name)
+    if end <= start:
+        end = end.replace(year=end.year + 1)
+    return coin.upper(), start, end
 
 
 @router.message(Command("start"))
@@ -108,23 +169,28 @@ async def cmd_cancel(message: Message, state: FSMContext) -> None:
 async def cmd_track(message: Message, state: FSMContext) -> None:
     await state.clear()
     await state.set_state(TrackSG.coin)
-    await message.answer("Тикер монеты, например SOL.\n/cancel — прервать.")
+    await message.answer(TRACK_PROMPT)
 
 
 @router.message(TrackSG.coin, F.text)
 async def on_coin(message: Message, state: FSMContext) -> None:
-    raw = (message.text or "").strip().upper()
+    raw = (message.text or "").strip()
     if not raw or raw.startswith("/"):
         return
-    venues = get_hub().find_venues(raw)
+    try:
+        coin, deposit = parse_track_input(raw)
+    except ValueError:
+        await message.answer(TRACK_PROMPT)
+        return
+    venues = await get_hub().rank_venues(coin)
     if not venues:
         await message.answer("Спотовая пара не найдена на включённых биржах. Другой тикер?")
         return
-    await state.update_data(coin=raw, venues=venues, deposit=None, pushover=False, mode="quiet")
+    await state.update_data(coin=coin, venues=venues, deposit=deposit, mode="quiet", events=_default_events())
     await state.set_state(TrackSG.exchange)
     names = ", ".join(v["label"] for v in venues)
     await message.answer(
-        f"{raw}: выберите биржу наблюдения.\nОстальные пойдут в сводный поток: {names}",
+        f"{coin}: выберите биржу наблюдения\nОстальные пойдут в сводный поток: {names}",
         reply_markup=exchanges_kb(venues),
     )
 
@@ -146,75 +212,11 @@ async def cb_exchange(query: CallbackQuery, state: FSMContext) -> None:
         await query.answer("Биржа не из списка", show_alert=True)
         return
     await state.update_data(exchange=exchange)
-    await state.set_state(TrackSG.deposit)
-    await query.answer()
-    if query.message:
-        await query.message.answer(
-            "Размер депозита в токенах (необязательно). Нужен для оценки реализации в расширенном режиме.",
-            reply_markup=deposit_kb(),
-        )
-
-
-@router.callback_query(TrackSG.deposit, F.data == "tr:skip")
-async def cb_skip_deposit(query: CallbackQuery, state: FSMContext) -> None:
-    await state.update_data(deposit=None)
     await state.set_state(TrackSG.options)
     await query.answer()
-    await _show_options(query, state)
-
-
-@router.message(TrackSG.deposit, F.text)
-async def on_deposit(message: Message, state: FSMContext) -> None:
-    raw = (message.text or "").strip()
-    if raw.startswith("/"):
-        return
-    try:
-        value = parse_amount(raw)
-    except ValueError:
-        await message.answer("Нужно число токенов, или нажмите «Пропустить».")
-        return
-    if value == 0:
-        value = None
-    await state.update_data(deposit=value)
-    await state.set_state(TrackSG.options)
-    data = await state.get_data()
-    await message.answer(_options_text(data), reply_markup=options_kb(False, "quiet"))
-
-
-def _options_text(data: dict) -> str:
-    dep = data.get("deposit")
-    dep_txt = "не задан" if not dep else str(dep)
-    return (
-        f"{data.get('coin')} · {data.get('exchange')}\n"
-        f"Депозит: {dep_txt}\n"
-        "Pushover — алерт на устройство при начале продаж.\n"
-        "Тихий режим следит за сменой потока. Расширенный добавляет крупные сделки и реализацию."
-    )
-
-
-async def _show_options(query: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
     if query.message:
-        await query.message.answer(
-            _options_text(data),
-            reply_markup=options_kb(bool(data.get("pushover")), data.get("mode") or "quiet"),
-        )
-
-
-@router.callback_query(TrackSG.options, F.data == "tr:po")
-async def cb_po(query: CallbackQuery, state: FSMContext) -> None:
-    settings = get_settings()
-    data = await state.get_data()
-    if not data.get("pushover") and not settings.pushover_configured:
-        await query.answer("Ключи Pushover не заданы в .env", show_alert=True)
-        return
-    data["pushover"] = not bool(data.get("pushover"))
-    await state.update_data(pushover=data["pushover"])
-    await query.answer()
-    if query.message:
-        await query.message.edit_reply_markup(
-            reply_markup=options_kb(data["pushover"], data.get("mode") or "quiet")
-        )
+        await query.message.answer(_options_text(data), reply_markup=options_kb(data.get("mode") or "quiet"))
 
 
 @router.callback_query(TrackSG.options, F.data == "tr:mode")
@@ -224,9 +226,58 @@ async def cb_mode(query: CallbackQuery, state: FSMContext) -> None:
     await state.update_data(mode=mode)
     await query.answer()
     if query.message:
-        await query.message.edit_reply_markup(
-            reply_markup=options_kb(bool(data.get("pushover")), mode)
+        await query.message.edit_reply_markup(reply_markup=options_kb(mode))
+
+
+@router.callback_query(TrackSG.options, F.data == "tr:events")
+async def cb_track_events(query: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(TrackSG.events)
+    data = await state.get_data()
+    await query.answer()
+    if query.message:
+        await query.message.answer(
+            "Pushover по событиям. Накопление включено по умолчанию и приходит с высоким приоритетом. "
+            "Начало покупок и продаж включается здесь и только на отмеченных таймфреймах.",
+            reply_markup=events_kb(data.get("events") or _default_events(), prefix="tr"),
         )
+
+
+@router.callback_query(TrackSG.events, F.data.startswith("tr:ev:"))
+async def cb_track_event_toggle(query: CallbackQuery, state: FSMContext) -> None:
+    name = (query.data or "").split(":")[2]
+    data = await state.get_data()
+    events = dict(data.get("events") or _default_events())
+    events[name] = not bool(events.get(name))
+    await state.update_data(events=events)
+    await query.answer()
+    if query.message:
+        await query.message.edit_reply_markup(reply_markup=events_kb(events, prefix="tr"))
+
+
+@router.callback_query(TrackSG.events, F.data.startswith("tr:tf:"))
+async def cb_track_event_tf(query: CallbackQuery, state: FSMContext) -> None:
+    tf = (query.data or "").split(":")[2]
+    data = await state.get_data()
+    events = dict(data.get("events") or _default_events())
+    selected = list(events.get("event_tfs") or [])
+    if tf in selected:
+        selected.remove(tf)
+    else:
+        selected.append(tf)
+    events["event_tfs"] = selected
+    await state.update_data(events=events)
+    await query.answer()
+    if query.message:
+        await query.message.edit_reply_markup(reply_markup=events_kb(events, prefix="tr"))
+
+
+@router.callback_query(TrackSG.events, F.data == "tr:back")
+async def cb_track_back(query: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(TrackSG.options)
+    data = await state.get_data()
+    await query.answer()
+    if query.message:
+        await query.message.answer(_options_text(data), reply_markup=options_kb(data.get("mode") or "quiet"))
 
 
 @router.callback_query(TrackSG.options, F.data == "tr:go")
@@ -239,8 +290,8 @@ async def cb_go(query: CallbackQuery, state: FSMContext) -> None:
             exchange=data["exchange"],
             deposit=data.get("deposit"),
             mode=data.get("mode") or "quiet",
-            pushover=bool(data.get("pushover")),
             venues=data.get("venues") or [],
+            events=data.get("events") or _default_events(),
         )
     except Exception as exc:
         if query.message:
@@ -254,153 +305,85 @@ async def cb_go(query: CallbackQuery, state: FSMContext) -> None:
 @router.message(Command("watches"))
 async def cmd_watches(message: Message, state: FSMContext) -> None:
     await state.clear()
-    cards = get_hub().list_cards()
-    if not cards:
-        await message.answer("Наблюдений нет. Добавьте командой /track")
-        return
-    for watch_id, text, pushover, mode in cards:
-        await message.answer(text, reply_markup=watch_kb(watch_id, pushover, mode))
+    text = get_hub().watches_text()
+    await message.answer(text or "Наблюдений нет. Добавьте командой /track")
 
 
 @router.message(Command("status"))
 async def cmd_status(message: Message, state: FSMContext, command: CommandObject) -> None:
+    if command.args and command.args.strip():
+        await state.clear()
+        await _answer_status(message, command.args)
+        return
+    await state.set_state(PickSG.status)
+    await message.answer("Номер наблюдения, например 4")
+
+
+@router.message(PickSG.status, F.text)
+async def on_status_id(message: Message, state: FSMContext) -> None:
+    if (message.text or "").startswith("/"):
+        return
     await state.clear()
+    await _answer_status(message, message.text or "")
+
+
+async def _answer_status(message: Message, raw: str) -> None:
     try:
-        watch_id = _id_arg(command.args)
+        watch_id = int(raw.strip().lstrip("#").split()[0])
         text = get_hub().status_text(watch_id)
     except Exception as exc:
-        await message.answer(str(exc))
+        await message.answer(str(exc) or "Нужен номер наблюдения")
         return
     await message.answer(text)
 
 
-@router.message(Command("untrack"))
-async def cmd_untrack(message: Message, state: FSMContext, command: CommandObject) -> None:
-    await state.clear()
-    try:
-        watch_id = _id_arg(command.args)
-        text = await get_hub().delete_watch(watch_id)
-    except Exception as exc:
-        await message.answer(str(exc))
+@router.message(Command("edit"))
+async def cmd_edit(message: Message, state: FSMContext, command: CommandObject) -> None:
+    if command.args and command.args.strip():
+        await state.clear()
+        await _show_edit(message, command.args)
         return
-    await message.answer(text)
+    await state.set_state(PickSG.edit)
+    await message.answer("Номер наблюдения, которое нужно изменить")
 
 
-@router.message(Command("tf"))
-async def cmd_tf(message: Message, state: FSMContext, command: CommandObject) -> None:
+@router.message(PickSG.edit, F.text)
+async def on_edit_id(message: Message, state: FSMContext) -> None:
+    if (message.text or "").startswith("/"):
+        return
     await state.clear()
+    await _show_edit(message, message.text or "")
+
+
+async def _show_edit(message: Message, raw: str) -> None:
     try:
-        watch_id = _id_arg(command.args)
-        selected = get_hub().timeframes_of(watch_id)
-    except Exception as exc:
-        await message.answer(str(exc))
+        watch_id = int(raw.strip().lstrip("#").split()[0])
+        watch = get_hub().watches[watch_id]
+    except Exception:
+        await message.answer("Наблюдение не найдено")
         return
     await message.answer(
-        f"Таймфреймы #{watch_id}. 12h и 24h всегда только в /status.",
-        reply_markup=tf_kb(watch_id, selected),
+        f"#{watch.id} · {watch.coin} · {display_name(watch.exchange)}",
+        reply_markup=edit_kb(watch.id, watch.mode),
     )
 
 
-@router.message(Command("mute"))
-async def cmd_mute(message: Message, state: FSMContext, command: CommandObject) -> None:
-    await state.clear()
-    parts = (command.args or "").split()
-    if len(parts) < 2:
-        await message.answer("Формат: /mute <id> <время>, например /mute 3 2h")
-        return
-    try:
-        watch_id = _id_arg(parts[0])
-        seconds = parse_duration(parts[1])
-        if not seconds:
-            raise ValueError("Не понял длительность. Пример: 30m, 2h, 1d")
-        text = await get_hub().mute(watch_id, seconds)
-    except Exception as exc:
-        await message.answer(str(exc))
-        return
-    await message.answer(text)
-
-
-@router.callback_query(F.data.startswith("w:po:"))
-async def cb_watch_po(query: CallbackQuery) -> None:
-    watch_id = int((query.data or "").split(":")[2])
-    try:
-        text = await get_hub().toggle_pushover(watch_id)
-    except Exception as exc:
-        await query.answer(str(exc), show_alert=True)
-        return
-    await query.answer(text)
-    await _refresh_watch_kb(query, watch_id)
-
-
-@router.callback_query(F.data.startswith("w:mode:"))
-async def cb_watch_mode(query: CallbackQuery) -> None:
+@router.callback_query(F.data.startswith("ed:mode:"))
+async def cb_edit_mode(query: CallbackQuery) -> None:
     watch_id = int((query.data or "").split(":")[2])
     try:
         text = await get_hub().toggle_mode(watch_id)
+        watch = get_hub().watches[watch_id]
     except Exception as exc:
         await query.answer(str(exc), show_alert=True)
         return
     await query.answer(text)
-    await _refresh_watch_kb(query, watch_id)
-
-
-@router.callback_query(F.data.startswith("w:dep:"))
-async def cb_watch_dep(query: CallbackQuery, state: FSMContext) -> None:
-    watch_id = int((query.data or "").split(":")[2])
-    await state.set_state(EditSG.deposit)
-    await state.update_data(watch_id=watch_id)
-    await query.answer()
     if query.message:
-        await query.message.answer(
-            f"Депозит для #{watch_id}: число токенов или «сброс»."
-        )
+        await query.message.edit_reply_markup(reply_markup=edit_kb(watch.id, watch.mode))
 
 
-@router.message(EditSG.deposit, F.text)
-async def on_edit_deposit(message: Message, state: FSMContext) -> None:
-    raw = (message.text or "").strip()
-    if raw.startswith("/"):
-        return
-    data = await state.get_data()
-    watch_id = int(data["watch_id"])
-    if raw.lower() in {"сброс", "нет", "-", "очистить"}:
-        value = None
-    else:
-        try:
-            value = parse_amount(raw)
-        except ValueError:
-            await message.answer("Нужно число или «сброс».")
-            return
-        if value == 0:
-            value = None
-    try:
-        text = await get_hub().set_deposit(watch_id, value)
-    except Exception as exc:
-        await message.answer(str(exc))
-        return
-    await state.clear()
-    await message.answer(text)
-
-
-@router.callback_query(F.data.startswith("w:tf:"))
-async def cb_watch_tf(query: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    watch_id = int((query.data or "").split(":")[2])
-    try:
-        selected = get_hub().timeframes_of(watch_id)
-    except Exception as exc:
-        await query.answer(str(exc), show_alert=True)
-        return
-    await query.answer()
-    if query.message:
-        await query.message.answer(
-            f"Таймфреймы #{watch_id}",
-            reply_markup=tf_kb(watch_id, selected),
-        )
-
-
-@router.callback_query(F.data.startswith("w:del:"))
-async def cb_watch_del(query: CallbackQuery, state: FSMContext) -> None:
+@router.callback_query(F.data.startswith("ed:del:"))
+async def cb_edit_del(query: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     watch_id = int((query.data or "").split(":")[2])
     try:
@@ -411,6 +394,71 @@ async def cb_watch_del(query: CallbackQuery, state: FSMContext) -> None:
     await query.answer("Удалено")
     if query.message:
         await query.message.answer(text)
+
+
+@router.callback_query(F.data.startswith("ed:tf:"))
+async def cb_edit_tf(query: CallbackQuery) -> None:
+    watch_id = int((query.data or "").split(":")[2])
+    try:
+        selected = get_hub().timeframes_of(watch_id)
+    except Exception as exc:
+        await query.answer(str(exc), show_alert=True)
+        return
+    await query.answer()
+    if query.message:
+        await query.message.answer(
+            f"Таймфреймы #{watch_id}. 5m по умолчанию выключен.",
+            reply_markup=tf_kb(watch_id, selected),
+        )
+
+
+@router.callback_query(F.data.startswith("ed:events:"))
+async def cb_edit_events(query: CallbackQuery) -> None:
+    watch_id = int((query.data or "").split(":")[2])
+    try:
+        events = get_hub().events_of(watch_id)
+    except Exception as exc:
+        await query.answer(str(exc), show_alert=True)
+        return
+    await query.answer()
+    if query.message:
+        await query.message.answer(
+            f"События #{watch_id}",
+            reply_markup=events_kb(events, prefix=f"e{watch_id}"),
+        )
+
+
+@router.callback_query(F.data.regexp(r"^e\d+:ev:"))
+async def cb_saved_event(query: CallbackQuery) -> None:
+    _prefix, _ev, name = (query.data or "").split(":")
+    watch_id = int(_prefix[1:])
+    try:
+        events = await get_hub().toggle_event(watch_id, name)
+    except Exception as exc:
+        await query.answer(str(exc), show_alert=True)
+        return
+    await query.answer()
+    if query.message:
+        await query.message.edit_reply_markup(reply_markup=events_kb(events, prefix=f"e{watch_id}"))
+
+
+@router.callback_query(F.data.regexp(r"^e\d+:tf:"))
+async def cb_saved_event_tf(query: CallbackQuery) -> None:
+    prefix, _tf, tf = (query.data or "").split(":")
+    watch_id = int(prefix[1:])
+    try:
+        events = await get_hub().toggle_event_tf(watch_id, tf)
+    except Exception as exc:
+        await query.answer(str(exc), show_alert=True)
+        return
+    await query.answer()
+    if query.message:
+        await query.message.edit_reply_markup(reply_markup=events_kb(events, prefix=f"e{watch_id}"))
+
+
+@router.callback_query(F.data.regexp(r"^e\d+:back$"))
+async def cb_saved_event_back(query: CallbackQuery) -> None:
+    await query.answer()
 
 
 @router.callback_query(F.data.startswith("tf:"))
@@ -434,13 +482,29 @@ async def cb_tf(query: CallbackQuery) -> None:
         await query.message.edit_reply_markup(reply_markup=tf_kb(watch_id, selected))
 
 
-async def _refresh_watch_kb(query: CallbackQuery, watch_id: int) -> None:
-    watch = get_hub().watches.get(watch_id)
-    if watch is None or query.message is None:
+@router.message(Command("delta"))
+async def cmd_delta(message: Message, state: FSMContext, command: CommandObject) -> None:
+    if command.args and command.args.strip():
+        await state.clear()
+        await _answer_delta(message, command.args)
         return
+    await state.set_state(PickSG.delta)
+    await message.answer("Сообщение вида: SOL 01.12 20:00 02.12 08:00")
+
+
+@router.message(PickSG.delta, F.text)
+async def on_delta(message: Message, state: FSMContext) -> None:
+    if (message.text or "").startswith("/"):
+        return
+    await state.clear()
+    await _answer_delta(message, message.text or "")
+
+
+async def _answer_delta(message: Message, raw: str) -> None:
     try:
-        await query.message.edit_reply_markup(
-            reply_markup=watch_kb(watch.id, watch.pushover, watch.mode)
-        )
-    except Exception:
-        logger.debug("keyboard refresh skipped")
+        coin, start, end = _parse_delta(raw, get_settings().tz)
+        text = await get_hub().delta_report(coin, start, end)
+    except Exception as exc:
+        await message.answer(str(exc) or "Не разобрал диапазон")
+        return
+    await message.answer(text)

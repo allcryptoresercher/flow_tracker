@@ -39,6 +39,7 @@ class Watch(Base):
     timeframes: Mapped[list] = mapped_column(JSONB, nullable=False)
     venues: Mapped[list] = mapped_column(JSONB, nullable=False)
     muted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notify_events: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
     )
@@ -85,6 +86,9 @@ class Bucket(Base):
     sum_sq: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     trade_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     sell_base: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    close: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class Event(Base):
@@ -105,3 +109,43 @@ class Event(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class SeriesRow(Base):
+    __tablename__ = "series_state"
+
+    watch_id: Mapped[int] = mapped_column(
+        ForeignKey("watches.id", ondelete="CASCADE"), primary_key=True
+    )
+    tf: Mapped[str] = mapped_column(String(8), primary_key=True)
+    direction: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    started_at: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    last_signal_at: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    signals: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    start_price: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    message_at: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    last_new_message_at: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    prev_direction: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    prev_sec: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    prev_signals: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    prev_price_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class RangeRow(Base):
+    __tablename__ = "range_state"
+
+    watch_id: Mapped[int] = mapped_column(
+        ForeignKey("watches.id", ondelete="CASCADE"), primary_key=True
+    )
+    tf: Mapped[str] = mapped_column(String(8), primary_key=True)
+    kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    started_at: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    low: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    high: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    confirm_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    pending: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    message_at: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    windows_seen: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    price_ready: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

@@ -91,7 +91,11 @@ class AppConfig:
         )
 
     def default_timeframes(self) -> list[str]:
-        raw = self.get("flow", "default_timeframes", default=["15m", "1h", "4h"])
+        from app.analytics.flow import DEFAULT_TFS
+
+        raw = self.get("flow", "default_timeframes", default=list(DEFAULT_TFS))
+        if not raw:
+            return list(DEFAULT_TFS)
         return [str(x) for x in raw]
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -15,34 +16,65 @@ from app.analytics.big_trade import BigTradeDetector
 from app.analytics.book import MinuteBook
 from app.analytics.flow import (
     ALL_TFS,
-    ALERT_TFS,
-    CONTEXT_TFS,
+    BUYING,
+    LOUD_TFS,
+    RANGE_TFS,
+    RIBBON_TFS,
+    SELLING,
     FlowEngine,
+    NotifyBlock,
     ScopeState,
     TF_SEC,
     WatchEval,
-    any_loud,
     compute_imbalance,
-    enters_selling,
     evaluate_watch,
-    primary_kind,
+    is_alert_tf,
+)
+from app.analytics.range_regime import (
+    ACCUMULATION,
+    CLOSE,
+    EDIT as RANGE_EDIT,
+    ENTER,
+    EXIT_DOWN,
+    EXIT_UP,
+    RangeState,
+    RangeView,
+    efficiency,
+    percentile,
+    percentile_rank,
+    step as range_step,
+)
+from app.analytics.series import (
+    EDIT,
+    FLIP,
+    RENEW,
+    SKIP,
+    START,
+    Series,
+    against_price,
+    expire,
+    open_series,
+    plan,
+    price_move_pct,
+    touch,
 )
 from app.bot.formatters import (
-    format_big_summary,
     format_big_trade,
+    format_continue_message,
     format_deleted,
-    format_deposit_line,
+    format_delta_message,
+    format_previous_series,
     format_pushover,
-    format_restored,
-    format_stall,
+    format_range_exit,
+    format_range_message,
     format_started,
     format_state_message,
-    format_status,
-    format_watch_card,
+    format_trend,
+    format_watch_line,
 )
-from app.collectors.trade_collector import TradeCollector
+from app.collectors.trade_collector import ExchangeTradeStream
 from app.config import AppConfig
-from app.db.models import Bucket, Event, FlowState, Watch
+from app.db.models import Bucket, Event, FlowState, RangeRow, SeriesRow, Watch
 from app.db.session import get_session_factory
 from app.exchanges.base import NormalizedTrade
 from app.exchanges.ccxt_adapter import CcxtExchangeAdapter
@@ -50,7 +82,16 @@ from app.exchanges.names import display_name, ordered_enabled
 from app.exchanges.registry import create_adapter
 from app.notify.publisher import AlertPublisher
 from app.notify.telegram_outbox import PRIO_BIG, PRIO_COMBO
-from app.utils.fmt import fmt_clock, fmt_duration, fmt_pct, fmt_r, fmt_tokens, fmt_z
+from app.utils.fmt import (
+    display_tz,
+    fmt_clock,
+    fmt_duration,
+    fmt_price,
+    fmt_r,
+    fmt_tokens,
+    fmt_usd,
+    fmt_z,
+)
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -92,6 +133,7 @@ class LiveWatch:
     venues: list[dict]
     muted_until: datetime | None
     created_at: datetime
+    events: dict
 
     @property
     def created_ts(self) -> float:
@@ -116,13 +158,16 @@ class RuntimeHub:
         self.engine = FlowEngine()
         self.big = BigTradeDetector(config, most_liquid_exchange=self.most_liquid)
         self.adapters: dict[str, CcxtExchangeAdapter] = {}
-        self.streams: dict[tuple[str, str], TradeCollector] = {}
+        self.streams: dict[str, ExchangeTradeStream] = {}
         self.watches: dict[int, LiveWatch] = {}
         self._lock = asyncio.Lock()
         self._tasks: list[asyncio.Task] = []
         self._liquidity: dict[str, tuple[float, str | None]] = {}
-        self._stall_open: set[tuple[str, str]] = set()
+        self._stall_open: set[str] = set()
         self._last_pushover: dict[int, float] = {}
+        self.series: dict[tuple[int, str], Series] = {}
+        self.ranges: dict[tuple[int, str], RangeState] = {}
+        self._price_ready: set[tuple[str, str]] = set()
 
     async def start(self) -> None:
         enabled = list(self.config.get("exchanges", "enabled", default=[]))
@@ -173,6 +218,20 @@ class RuntimeHub:
             )
         return found
 
+    async def rank_venues(self, coin: str) -> list[dict]:
+        found = self.find_venues(coin)
+        for venue in found:
+            adapter = self.adapters.get(venue["exchange"])
+            volume = 0.0
+            if adapter is not None:
+                try:
+                    volume = float(await adapter.fetch_quote_volume(venue["symbol"]) or 0.0)
+                except Exception as exc:
+                    logger.warning("quote volume %s %s: %s", venue["exchange"], venue["symbol"], exc)
+            venue["volume"] = volume
+        found.sort(key=lambda item: item["volume"], reverse=True)
+        return found
+
     async def create_watch(
         self,
         *,
@@ -180,32 +239,32 @@ class RuntimeHub:
         exchange: str,
         deposit: float | None,
         mode: str,
-        pushover: bool,
         venues: list[dict],
+        events: dict | None = None,
     ) -> str:
         coin = coin.upper().strip()
         exchange = exchange.lower().strip()
-        if pushover and not _pushover_ready():
-            raise ValueError("Ключи Pushover не заданы")
         chosen = next((v for v in venues if v["exchange"] == exchange), None)
         if chosen is None:
             raise ValueError("Биржа недоступна для этой монеты")
+        notify = _normalize_events(events)
         limit = int(self.config.get("flow", "max_watches", default=50))
         async with self._lock:
             if len(self.watches) >= limit:
                 raise ValueError(f"Лимит наблюдений: {limit}")
             if any(w.coin == coin and w.exchange == exchange for w in self.watches.values()):
                 raise ValueError(f"{coin} на {display_name(exchange)} уже отслеживается")
-            tfs = self.config.default_timeframes()
+            tfs = [tf for tf in self.config.default_timeframes() if tf in ALL_TFS]
             row = Watch(
                 coin=coin,
                 exchange=exchange,
                 symbol=chosen["symbol"],
                 deposit_tokens=deposit,
                 mode=mode if mode in ("quiet", "full") else "quiet",
-                pushover=bool(pushover),
+                pushover=_events_on(notify),
                 timeframes=tfs,
                 venues=[{"exchange": v["exchange"], "symbol": v["symbol"]} for v in venues],
+                notify_events=notify,
                 created_at=_utcnow(),
             )
             factory = get_session_factory()
@@ -216,6 +275,7 @@ class RuntimeHub:
             live = _live_from_row(row)
             self.watches[live.id] = live
             await self._sync_streams()
+        asyncio.create_task(self._backfill_prices(live.exchange, live.symbol), name="price-backfill")
         labels = [display_name(v["exchange"]) for v in live.venues]
         return format_started(
             watch_id=live.id,
@@ -227,64 +287,50 @@ class RuntimeHub:
             venues=labels,
         )
 
-    def list_cards(self) -> list[tuple[int, str, bool, str]]:
-        """Return (id, text, pushover, mode) for the watch list."""
-        now = time.time()
-        cards: list[tuple[int, str, bool, str]] = []
-        for watch in sorted(self.watches.values(), key=lambda w: w.id):
-            lines = self._state_lines(watch, now, alert_only=True)
-            muted = None
-            if watch.muted(now) and watch.muted_until:
-                muted = "заглушено до " + fmt_clock(watch.muted_until, _tz())
-            text = format_watch_card(
+    def watches_text(self) -> str:
+        lines = [
+            format_watch_line(
                 watch_id=watch.id,
                 coin=watch.coin,
                 exchange_label=display_name(watch.exchange),
                 mode=watch.mode,
                 pushover=watch.pushover,
                 timeframes=list(watch.timeframes),
-                lines=lines,
-                muted_txt=muted,
             )
-            cards.append((watch.id, text, watch.pushover, watch.mode))
-        return cards
+            for watch in sorted(self.watches.values(), key=lambda item: item.id)
+        ]
+        return "\n".join(lines)
 
     def status_text(self, watch_id: int) -> str:
         watch = self.watches.get(watch_id)
         if watch is None:
             raise ValueError("Наблюдение не найдено")
         now = time.time()
-        lines = self._state_lines(watch, now, alert_only=False)
-        last = self.book.last_trade_ts(watch.ex_pairs())
-        if last <= 0:
-            last_txt = "нет сделок"
-        else:
-            age = fmt_duration(max(0.0, now - last))
-            last_txt = f"{fmt_clock(_from_ts(last) or _utcnow(), _tz())} ({age} назад)"
-        muted = None
-        if watch.muted(now) and watch.muted_until:
-            muted = "заглушено до " + fmt_clock(watch.muted_until, _tz())
-        realization = None
-        if watch.mode == "full" and watch.deposit:
-            _delta, sold, _vol = self.book.sum_since(watch.ex_pairs(), watch.created_ts)
-            pct = sold / watch.deposit * 100.0
-            realization = (
-                f"Реализация (оценка): {fmt_pct(pct)} "
-                f"({fmt_tokens(sold)} / {fmt_tokens(watch.deposit)} {watch.coin})"
+        label = display_name(watch.exchange)
+        lines = [
+            f"#{watch.id} · {watch.coin} · {label}",
+            self._trend_line(watch, now),
+        ]
+        for tf in [item for item in ALL_TFS if item in watch.timeframes]:
+            window = TF_SEC[tf]
+            series = self.series.get((watch.id, tf))
+            if series and series.direction in (BUYING, SELLING):
+                noun = "покупки" if series.direction == BUYING else "продажи"
+                age = fmt_duration(max(0.0, now - series.started_at))
+                head = f"{tf}: {noun} {age} · {series.signals} сигналов"
+            else:
+                state = self.engine.scope(watch.id, tf, "ex").state
+                head = f"{tf}: {state}"
+            if now < watch.created_ts + window:
+                lines.append(f"{head} · прогрев")
+                continue
+            ex_delta, _, _ = self.book.sum_since(watch.ex_pairs(), now - window)
+            agg_delta, _, _ = self.book.sum_since(watch.pairs(), now - window)
+            lines.append(
+                f"{head}\n  {label}: Δ {fmt_usd(ex_delta, signed=True)} · "
+                f"сводно Δ {fmt_usd(agg_delta, signed=True)}"
             )
-        return format_status(
-            watch_id=watch.id,
-            coin=watch.coin,
-            exchange_label=display_name(watch.exchange),
-            mode=watch.mode,
-            pushover=watch.pushover,
-            timeframes=list(watch.timeframes),
-            lines=lines,
-            last_txt=last_txt,
-            venues=[display_name(v["exchange"]) for v in watch.venues],
-            realization=realization,
-            muted_txt=muted,
-        )
+        return "\n".join(lines)
 
     async def delete_watch(self, watch_id: int) -> str:
         async with self._lock:
@@ -352,20 +398,49 @@ class RuntimeHub:
             return f"#{watch.id}: депозит {fmt_tokens(deposit)} {watch.coin}"
 
     async def toggle_timeframe(self, watch_id: int, tf: str) -> list[str]:
-        if tf not in ALERT_TFS:
+        if tf not in ALL_TFS:
             raise ValueError("Неизвестный таймфрейм")
         async with self._lock:
             watch = self._need(watch_id)
-            selected = [item for item in watch.timeframes if item in ALERT_TFS]
+            selected = [item for item in watch.timeframes if item in ALL_TFS]
             if tf in selected:
                 if len(selected) == 1:
                     raise ValueError("Нужен хотя бы один таймфрейм")
                 selected.remove(tf)
             else:
                 selected.append(tf)
-            watch.timeframes = [item for item in ALERT_TFS if item in selected]
+            watch.timeframes = [item for item in ALL_TFS if item in selected]
             await self._save(watch)
             return list(watch.timeframes)
+
+    def events_of(self, watch_id: int) -> dict:
+        return dict(self._need(watch_id).events)
+
+    async def toggle_event(self, watch_id: int, name: str) -> dict:
+        if name not in {"accumulation", "start_buy", "start_sell"}:
+            raise ValueError("Неизвестное событие")
+        async with self._lock:
+            watch = self._need(watch_id)
+            if not watch.events.get(name) and not _pushover_ready():
+                raise ValueError("Ключи Pushover не заданы в .env")
+            watch.events[name] = not bool(watch.events.get(name))
+            watch.pushover = _events_on(watch.events)
+            await self._save(watch)
+            return dict(watch.events)
+
+    async def toggle_event_tf(self, watch_id: int, tf: str) -> dict:
+        if not is_alert_tf(tf):
+            raise ValueError("Для событий доступны 5m, 15m, 1h и 4h")
+        async with self._lock:
+            watch = self._need(watch_id)
+            selected = [item for item in watch.events.get("event_tfs") or [] if is_alert_tf(item)]
+            if tf in selected:
+                selected.remove(tf)
+            else:
+                selected.append(tf)
+            watch.events["event_tfs"] = [item for item in ALL_TFS if item in selected]
+            await self._save(watch)
+            return dict(watch.events)
 
     def timeframes_of(self, watch_id: int) -> list[str]:
         return list(self._need(watch_id).timeframes)
@@ -384,7 +459,9 @@ class RuntimeHub:
 
     async def on_trade(self, trade: NormalizedTrade) -> None:
         ts = trade.timestamp.timestamp() if trade.timestamp else time.time()
-        self.book.add(trade.exchange, trade.symbol, ts, trade.side, trade.cost, trade.amount)
+        self.book.add(
+            trade.exchange, trade.symbol, ts, trade.side, trade.cost, trade.amount, trade.price
+        )
         ids = self._full_watch_ids(trade.exchange, trade.symbol, include_muted=False)
         # Still feed the detector when every full watch is muted, so the
         # threshold window keeps filling. Alerts are addressed only to open watches.
@@ -431,11 +508,12 @@ class RuntimeHub:
 
     async def _evaluate_one(self, watch: LiveWatch, now: float) -> None:
         params = self.config.flow_params(watch.coin)
+        cooldown = params.alert_cooldown_sec
 
         def stats_fn(venues, window, ts):
             return self.book.window(venues, ts - window, ts), self.book.last_trade_ts(venues)
 
-        blocks = evaluate_watch(
+        tick = evaluate_watch(
             self.engine,
             WatchEval(
                 watch_id=watch.id,
@@ -449,33 +527,83 @@ class RuntimeHub:
             params,
             stats_fn,
         )
-        if not blocks:
-            return
+        for tf in tick.closed:
+            self._close_series(watch.id, tf)
+        for tf in list(watch.timeframes):
+            series = self.series.get((watch.id, tf))
+            if series is not None:
+                expire(series, now, TF_SEC[tf])
 
-        deposit_line = None
-        big_line = None
-        if watch.mode == "full":
-            if watch.deposit:
-                _delta, sold, _vol = self.book.sum_since(watch.ex_pairs(), watch.created_ts)
-                deposit_line = format_deposit_line(
-                    deposit=watch.deposit,
-                    sold=sold,
-                    coin=watch.coin,
-                    exchange_label=display_name(watch.exchange),
+        openers: list[tuple[str, NotifyBlock]] = []
+        renews: list[NotifyBlock] = []
+        edits: dict[int, list[NotifyBlock]] = defaultdict(list)
+        for block in tick.alerts:
+            if block.tf not in watch.timeframes:
+                continue
+            if block.kind in {"start_sell", "flip_sell"}:
+                direction = SELLING
+            elif block.kind in {"start_buy", "flip_buy"}:
+                direction = BUYING
+            else:
+                direction = block.ex.new
+            series = self.series.setdefault((watch.id, block.tf), Series())
+            action = plan(series, direction, now, TF_SEC[block.tf], cooldown)
+            if action == SKIP:
+                continue
+            if action == EDIT and series.message_id:
+                edits[int(series.message_id)].append(block)
+            elif action == RENEW:
+                renews.append(block)
+            else:
+                openers.append((action, block))
+
+        if openers:
+            await self._send_openers(watch, openers, now)
+        if renews:
+            await self._send_renews(watch, renews, now)
+        for message_id, blocks in edits.items():
+            await self._edit_series(watch, message_id, blocks, now)
+        await self._evaluate_ranges(watch, now)
+
+    async def _send_openers(self, watch: LiveWatch, openers: list[tuple[str, NotifyBlock]], now: float) -> None:
+        label = display_name(watch.exchange)
+        last_price = self._last_price(watch)
+        prev_lines: list[str] = []
+        blocks: list[NotifyBlock] = []
+        tfs: list[str] = []
+        loud = False
+        for action, block in openers:
+            series = self.series[(watch.id, block.tf)]
+            direction = SELLING if block.kind in {"start_sell", "flip_sell"} or block.ex.new == SELLING else BUYING
+            if action == FLIP and series.direction:
+                prev_lines.append(
+                    format_previous_series(
+                        series.direction,
+                        max(0.0, now - series.started_at),
+                        series.signals,
+                        price_move_pct(series.start_price, last_price),
+                    )
                 )
-            window_min = float(self.config.get("big", "summary_minutes", default=30))
-            big_line = format_big_summary(self.big.recent_summary(watch.id, window_min))
-
+            if action in {START, FLIP}:
+                open_series(series, direction, now, last_price, last_price)
+            else:
+                touch(series, now)
+                series.message_id = None
+                series.message_at = now
+                series.last_new_message_at = now
+            blocks.append(block)
+            tfs.append(block.tf)
+            if direction == SELLING and block.tf in LOUD_TFS and action in {START, FLIP}:
+                loud = True
+            await self._maybe_pushover_direction(watch, block, direction, now)
         text = format_state_message(
             coin=watch.coin,
-            exchange_label=display_name(watch.exchange),
+            exchange_label=label,
             watch_id=watch.id,
             blocks=blocks,
-            deposit_line=deposit_line,
-            big_line=big_line,
+            trend=self._trend_line(watch, now),
+            previous="\n".join(prev_lines) or None,
         )
-        loud = any_loud(blocks)
-        kind = primary_kind(blocks) or "state"
         minute = int(now) // 60
         await self._emit(
             {
@@ -484,60 +612,372 @@ class RuntimeHub:
                 "text": text,
                 "silent": not loud,
                 "priority": PRIO_COMBO if loud else PRIO_BIG,
-                "idempotency_key": f"msg:{watch.id}:{minute}:{kind}",
+                "idempotency_key": f"msg:{watch.id}:{minute}:{'-'.join(tfs)}",
+                "bind": {"watch_id": watch.id, "tfs": tfs, "slot": "series"},
             }
         )
+
+    async def _send_renews(self, watch: LiveWatch, blocks: list[NotifyBlock], now: float) -> None:
+        tfs: list[str] = []
         for block in blocks:
-            for scope, snap in (("ex", block.ex), ("agg", block.agg)):
-                if not snap.changed:
-                    continue
-                await self._insert_event(
-                    watch.id,
-                    "state_change",
-                    f"st:{watch.id}:{block.tf}:{scope}:{snap.old}:{snap.new}:{minute}",
-                    {"tf": block.tf, "scope": scope, "old": snap.old, "new": snap.new},
-                )
+            series = self.series[(watch.id, block.tf)]
+            touch(series, now)
+            series.message_id = None
+            series.message_at = now
+            series.last_new_message_at = now
+            tfs.append(block.tf)
+        text = self._continue_text(watch, tfs, now)
+        await self._emit(
+            {
+                "type": "state_renew",
+                "watch_id": watch.id,
+                "text": text,
+                "silent": True,
+                "priority": PRIO_BIG,
+                "idempotency_key": f"renew:{watch.id}:{int(now)}:{'-'.join(tfs)}",
+                "bind": {"watch_id": watch.id, "tfs": tfs, "slot": "series"},
+            }
+        )
 
-        if watch.pushover and enters_selling(blocks):
-            cool = float(self.config.get("flow", "pushover_cooldown_sec", default=3600))
-            last = self._last_pushover.get(watch.id, 0.0)
-            if now - last >= cool:
-                self._last_pushover[watch.id] = now
-                block = enters_selling(blocks)[0]
-                title, body = format_pushover(watch.coin, display_name(watch.exchange), block)
-                await self._emit(
-                    {
-                        "type": "pushover",
-                        "watch_id": watch.id,
-                        "title": title,
-                        "text": body,
-                        "idempotency_key": f"po:{watch.id}:{minute}",
-                    }
-                )
-
-    def _state_lines(self, watch: LiveWatch, now: float, *, alert_only: bool) -> list[str]:
-        selected = list(watch.timeframes)
-        tfs = [tf for tf in ALL_TFS if tf in selected or (not alert_only and tf in CONTEXT_TFS)]
-        lines: list[str] = []
+    def _continue_text(self, watch: LiveWatch, tfs: list[str], now: float) -> str:
+        rows = []
         for tf in tfs:
-            window = TF_SEC[tf]
-            tag = " · контекст" if tf in CONTEXT_TFS and tf not in selected else ""
-            if now < watch.created_ts + window:
-                lines.append(f"{tf}{tag}: прогрев")
+            series = self.series.get((watch.id, tf))
+            if series is None or not series.direction:
                 continue
-            ex_stats = self.book.window(watch.ex_pairs(), now - window, now)
-            agg_stats = self.book.window(watch.pairs(), now - window, now)
-            ex_imb = compute_imbalance(ex_stats)
-            agg_imb = compute_imbalance(agg_stats)
-            ex_state = self.engine.scope(watch.id, tf, "ex")
-            agg_state = self.engine.scope(watch.id, tf, "agg")
-            lines.append(
-                f"{tf}{tag}: биржа {ex_state.state} r {fmt_r(ex_imb.r if ex_imb else ex_state.r)} "
-                f"z {fmt_z(ex_imb.z if ex_imb else ex_state.z)} · "
-                f"сводно {agg_state.state} r {fmt_r(agg_imb.r if agg_imb else agg_state.r)} "
-                f"z {fmt_z(agg_imb.z if agg_imb else agg_state.z)}"
+            delta_ex, _, _ = self.book.sum_since(watch.ex_pairs(), series.started_at)
+            delta_agg, _, _ = self.book.sum_since(watch.pairs(), series.started_at)
+            last_price = self._last_price(watch)
+            samples = self.book.range_pcts(watch.exchange, watch.symbol, TF_SEC[tf], now)
+            rows.append(
+                {
+                    "tf": tf,
+                    "direction": series.direction,
+                    "started_at": series.started_at,
+                    "now": now,
+                    "signals": series.signals,
+                    "delta_ex": delta_ex,
+                    "delta_agg": delta_agg,
+                    "start_price": series.start_price,
+                    "last_price": last_price,
+                    "against": against_price(
+                        series.direction, series.start_price, last_price, percentile(samples, 50)
+                    ),
+                }
             )
-        return lines
+        return format_continue_message(
+            coin=watch.coin,
+            exchange_label=display_name(watch.exchange),
+            watch_id=watch.id,
+            rows=rows,
+            trend=self._trend_line(watch, now),
+            tz_name=_tz(),
+        )
+
+    async def _edit_series(self, watch: LiveWatch, message_id: int, blocks: list[NotifyBlock], now: float) -> None:
+        touched = {block.tf for block in blocks}
+        for block in blocks:
+            series = self.series[(watch.id, block.tf)]
+            touch(series, now)
+        rows = []
+        tfs = []
+        for (watch_id, tf), series in self.series.items():
+            if watch_id != watch.id or series.message_id != message_id or not series.direction:
+                continue
+            if tf not in touched and tf not in watch.timeframes:
+                continue
+            tfs.append(tf)
+            delta_ex, _, _ = self.book.sum_since(watch.ex_pairs(), series.started_at)
+            delta_agg, _, _ = self.book.sum_since(watch.pairs(), series.started_at)
+            last_price = self._last_price(watch)
+            samples = self.book.range_pcts(watch.exchange, watch.symbol, TF_SEC[tf], now)
+            rows.append(
+                {
+                    "tf": tf,
+                    "direction": series.direction,
+                    "started_at": series.started_at,
+                    "now": now,
+                    "signals": series.signals,
+                    "delta_ex": delta_ex,
+                    "delta_agg": delta_agg,
+                    "start_price": series.start_price,
+                    "last_price": last_price,
+                    "against": against_price(
+                        series.direction, series.start_price, last_price, percentile(samples, 50)
+                    ),
+                }
+            )
+        if not rows:
+            return
+        rows.sort(key=lambda row: ALL_TFS.index(row["tf"]) if row["tf"] in ALL_TFS else 99)
+        text = format_continue_message(
+            coin=watch.coin,
+            exchange_label=display_name(watch.exchange),
+            watch_id=watch.id,
+            rows=rows,
+            trend=self._trend_line(watch, now),
+            tz_name=_tz(),
+        )
+        await self._emit(
+            {
+                "type": "state_edit",
+                "watch_id": watch.id,
+                "text": text,
+                "silent": True,
+                "priority": PRIO_BIG,
+                "edit_message_id": message_id,
+                "idempotency_key": f"edit:{watch.id}:{message_id}:{int(now)}",
+                "bind": {"watch_id": watch.id, "tfs": [row["tf"] for row in rows], "slot": "series"},
+            }
+        )
+
+    async def _evaluate_ranges(self, watch: LiveWatch, now: float) -> None:
+        for tf in RANGE_TFS:
+            if tf not in watch.timeframes or watch.muted(now):
+                continue
+            window = TF_SEC[tf]
+            if now < watch.created_ts + window:
+                continue
+            state = self.ranges.setdefault((watch.id, tf), RangeState())
+            state.windows_seen += 1
+            view = self._range_view(watch, tf, now, state)
+            if view is None:
+                continue
+            size = 300 if tf in {"15m", "1h"} else 900
+            closes = self.book.candle_closes(watch.exchange, watch.symbol, now, size)
+            event = range_step(state, view, now, closes)
+            if event in {None, CLOSE}:
+                continue
+            await self._emit_range(watch, tf, state, view, event, now)
+
+    def _range_view(self, watch: LiveWatch, tf: str, now: float, state: RangeState) -> RangeView | None:
+        window = TF_SEC[tf]
+        stats = self.book.window(watch.ex_pairs(), now - window, now)
+        imb = compute_imbalance(stats)
+        bar = self.book.ohlc(watch.exchange, watch.symbol, now - window, now)
+        if bar is None or bar[1] <= 0:
+            return None
+        high, low, _first, last, closes = bar
+        samples = self.book.range_pcts(watch.exchange, watch.symbol, window, now)
+        ready = (watch.exchange, watch.symbol) in self._price_ready or state.windows_seen >= 20
+        pos, neg = self._signed_parts(watch, window, now)
+        return RangeView(
+            r=imb.r if imb else 0.0,
+            z=imb.z if imb else 0.0,
+            pos_parts=pos,
+            neg_parts=neg,
+            range_pct=(high - low) / low * 100.0,
+            p40=percentile(samples, 40),
+            er=efficiency(closes),
+            high=high,
+            low=low,
+            close=last,
+            ready=ready and percentile(samples, 40) is not None,
+        )
+
+    def _signed_parts(self, watch: LiveWatch, window: int, now: float) -> tuple[int, int]:
+        step = window / 4.0
+        pos = neg = 0
+        for index in range(4):
+            start = now - window + index * step
+            stats = self.book.window(watch.ex_pairs(), start, start + step)
+            if stats.delta_usd > 0:
+                pos += 1
+            elif stats.delta_usd < 0:
+                neg += 1
+        return pos, neg
+
+    async def _emit_range(
+        self,
+        watch: LiveWatch,
+        tf: str,
+        state: RangeState,
+        view: RangeView,
+        event: str,
+        now: float,
+    ) -> None:
+        label = display_name(watch.exchange)
+        trend = self._trend_line(watch, now)
+        agg = self.engine.scope(watch.id, tf, "agg")
+        samples = self.book.range_pcts(watch.exchange, watch.symbol, TF_SEC[tf], now)
+        loud = False
+        if event == ENTER:
+            text = format_range_message(
+                kind=state.kind or ACCUMULATION,
+                coin=watch.coin,
+                exchange_label=label,
+                watch_id=watch.id,
+                tf=tf,
+                low=state.low,
+                high=state.high,
+                range_pct=view.range_pct,
+                rank_pct=percentile_rank(samples, view.range_pct),
+                r=view.r,
+                z=view.z,
+                delta=self.book.window(watch.ex_pairs(), now - TF_SEC[tf], now).delta_usd,
+                parts=view.pos_parts if state.kind == ACCUMULATION else view.neg_parts,
+                agg_state=agg.state,
+                agg_r=agg.r,
+                trend=trend,
+            )
+            if state.kind != ACCUMULATION and tf in LOUD_TFS:
+                loud = True
+            if watch.events.get("accumulation") and state.kind == ACCUMULATION:
+                await self._pushover(
+                    watch,
+                    f"{watch.coin} · {label} · НАКОПЛЕНИЕ",
+                    f"{tf} {fmt_price(state.low)}–{fmt_price(state.high)}",
+                    now,
+                    priority=1,
+                )
+        elif event == RANGE_EDIT and state.message_id:
+            text = format_range_message(
+                kind=state.kind or ACCUMULATION,
+                coin=watch.coin,
+                exchange_label=label,
+                watch_id=watch.id,
+                tf=tf,
+                low=state.low,
+                high=state.high,
+                range_pct=view.range_pct,
+                rank_pct=percentile_rank(samples, view.range_pct),
+                r=view.r,
+                z=view.z,
+                delta=self.book.sum_since(watch.ex_pairs(), state.started_at)[0],
+                parts=view.pos_parts if state.kind == ACCUMULATION else view.neg_parts,
+                agg_state=agg.state,
+                agg_r=agg.r,
+                trend=trend,
+            )
+            await self._emit(
+                {
+                    "type": "range_edit",
+                    "watch_id": watch.id,
+                    "text": text,
+                    "silent": True,
+                    "priority": PRIO_BIG,
+                    "edit_message_id": state.message_id,
+                    "idempotency_key": f"redit:{watch.id}:{tf}:{int(now)}",
+                    "bind": {"watch_id": watch.id, "tfs": [tf], "slot": "range"},
+                }
+            )
+            return
+        elif event in {EXIT_UP, EXIT_DOWN}:
+            side = "up" if event == EXIT_UP else "down"
+            delta_ex, _, _ = self.book.sum_since(watch.ex_pairs(), state.started_at)
+            delta_agg, _, _ = self.book.sum_since(watch.pairs(), state.started_at)
+            text = format_range_exit(
+                kind=state.kind or ACCUMULATION,
+                side=side,
+                coin=watch.coin,
+                exchange_label=label,
+                watch_id=watch.id,
+                tf=tf,
+                low=state.low,
+                high=state.high,
+                held_sec=max(0.0, now - state.started_at),
+                close=view.close,
+                delta_ex=delta_ex,
+                delta_agg=delta_agg,
+                trend=trend,
+            )
+            loud = event == EXIT_DOWN and state.kind == ACCUMULATION and tf in LOUD_TFS
+            state.kind = None
+            state.message_id = None
+        else:
+            return
+        await self._emit(
+            {
+                "type": "range",
+                "watch_id": watch.id,
+                "text": text,
+                "silent": not loud,
+                "priority": PRIO_COMBO if loud else PRIO_BIG,
+                "idempotency_key": f"range:{watch.id}:{tf}:{event}:{int(now)}",
+                "bind": {"watch_id": watch.id, "tfs": [tf], "slot": "range"},
+            }
+        )
+
+    def _trend_line(self, watch: LiveWatch, now: float) -> str:
+        parts: list[tuple[str, str, str, float | None]] = []
+        for tf in RIBBON_TFS:
+            regime = self.ranges.get((watch.id, tf))
+            if regime and regime.kind:
+                noun = "накопление" if regime.kind == ACCUMULATION else "распределение"
+                parts.append((tf, "◆", noun, max(0.0, now - regime.started_at)))
+                continue
+            if tf == "24h":
+                state = self.engine.scope(watch.id, tf, "ex")
+                if state.state == BUYING:
+                    parts.append((tf, "▲", "покупки", max(0.0, now - state.entered_at)))
+                elif state.state == SELLING:
+                    parts.append((tf, "▼", "продажи", max(0.0, now - state.entered_at)))
+                else:
+                    parts.append((tf, "▬", "", None))
+                continue
+            series = self.series.get((watch.id, tf))
+            if series and series.direction == BUYING:
+                parts.append((tf, "▲", "покупки", max(0.0, now - series.started_at)))
+            elif series and series.direction == SELLING:
+                parts.append((tf, "▼", "продажи", max(0.0, now - series.started_at)))
+            else:
+                parts.append((tf, "▬", "", None))
+        return format_trend(parts)
+
+    def _last_price(self, watch: LiveWatch) -> float:
+        bar = self.book.ohlc(watch.exchange, watch.symbol, time.time() - 86400, time.time() + 60)
+        return bar[3] if bar else 0.0
+
+    def _close_series(self, watch_id: int, tf: str) -> None:
+        series = self.series.get((watch_id, tf))
+        if series is None:
+            return
+        series.direction = None
+        series.message_id = None
+        series.signals = 0
+
+    async def _maybe_pushover_direction(self, watch: LiveWatch, block: NotifyBlock, direction: str, now: float) -> None:
+        events = watch.events or {}
+        tfs = events.get("event_tfs") or []
+        if block.tf not in tfs:
+            return
+        if direction == SELLING and not events.get("start_sell"):
+            return
+        if direction == BUYING and not events.get("start_buy"):
+            return
+        if block.kind.startswith("continue"):
+            return
+        title, body = format_pushover(watch.coin, display_name(watch.exchange), block)
+        await self._pushover(watch, title, body, now, priority=0)
+
+    async def _pushover(self, watch: LiveWatch, title: str, body: str, now: float, *, priority: int) -> None:
+        cool = float(self.config.get("flow", "pushover_cooldown_sec", default=3600))
+        last = self._last_pushover.get(watch.id, 0.0)
+        if now - last < cool:
+            return
+        self._last_pushover[watch.id] = now
+        await self._emit(
+            {
+                "type": "pushover",
+                "watch_id": watch.id,
+                "title": title,
+                "text": body,
+                "priority": priority,
+                "idempotency_key": f"po:{watch.id}:{int(now)}:{priority}",
+            }
+        )
+
+    def bind_sent(self, bind: dict, message_id: int) -> None:
+        slot = self.series if bind.get("slot") == "series" else self.ranges
+        for tf in bind.get("tfs") or []:
+            row = slot.get((int(bind["watch_id"]), tf))
+            if row is None:
+                continue
+            if message_id:
+                row.message_id = int(message_id)
+                row.message_at = time.time()
+            else:
+                row.message_id = None
 
     async def _restore(self) -> None:
         factory = get_session_factory()
@@ -552,6 +992,8 @@ class RuntimeHub:
                     await session.execute(select(Bucket).where(Bucket.minute_start >= since))
                 ).scalars().all()
             )
+            series_rows = list((await session.execute(select(SeriesRow))).scalars().all())
+            range_rows = list((await session.execute(select(RangeRow))).scalars().all())
             po = await session.execute(
                 select(Event.watch_id, func.max(Event.ts))
                 .where(Event.type == "pushover")
@@ -575,29 +1017,66 @@ class RuntimeHub:
                 sum_sq=row.sum_sq,
                 trade_count=row.trade_count,
                 sell_base=row.sell_base,
+                high=row.high,
+                low=row.low,
+                close=row.close,
             )
+        for row in series_rows:
+            self.series[(row.watch_id, row.tf)] = Series(
+                direction=row.direction,
+                started_at=row.started_at,
+                last_signal_at=row.last_signal_at,
+                signals=row.signals,
+                start_price=row.start_price,
+                message_id=row.message_id,
+                message_at=row.message_at,
+                last_new_message_at=row.last_new_message_at,
+                prev_direction=row.prev_direction,
+                prev_sec=row.prev_sec,
+                prev_signals=row.prev_signals,
+                prev_price_pct=row.prev_price_pct,
+            )
+        for row in range_rows:
+            self.ranges[(row.watch_id, row.tf)] = RangeState(
+                kind=row.kind,
+                started_at=row.started_at,
+                low=row.low,
+                high=row.high,
+                confirm_count=row.confirm_count,
+                pending=row.pending,
+                message_id=row.message_id,
+                message_at=row.message_at,
+                windows_seen=row.windows_seen,
+            )
+            if row.price_ready:
+                watch = self.watches.get(row.watch_id)
+                if watch is not None:
+                    self._price_ready.add((watch.exchange, watch.symbol))
         logger.info("Restored watches=%s buckets=%s", len(rows), len(buckets))
 
     async def _sync_streams(self) -> None:
-        needed: set[tuple[str, str]] = set()
+        needed: dict[str, set[str]] = defaultdict(set)
         for watch in self.watches.values():
-            for pair in watch.pairs():
-                needed.add(pair)
-        for exchange, symbol in sorted(needed):
-            if (exchange, symbol) in self.streams:
-                continue
+            for exchange, symbol in watch.pairs():
+                needed[exchange].add(symbol)
+        for exchange, symbols in needed.items():
             adapter = self.adapters.get(exchange)
             if adapter is None:
-                logger.warning("No adapter for %s, stream %s skipped", exchange, symbol)
+                logger.warning("No adapter for %s, %s symbols skipped", exchange, len(symbols))
                 continue
-            collector = TradeCollector(adapter, symbol, self.on_trade, self.config)
-            collector.start()
-            self.streams[(exchange, symbol)] = collector
-        for key in list(self.streams):
-            if key not in needed:
-                await self.streams[key].stop()
-                del self.streams[key]
-                self._stall_open.discard(key)
+            stream = self.streams.get(exchange)
+            if stream is None:
+                stream = ExchangeTradeStream(adapter, self.on_trade, self.config)
+                stream.set_symbols(symbols)
+                stream.start()
+                self.streams[exchange] = stream
+            else:
+                stream.set_symbols(symbols)
+        for exchange in list(self.streams):
+            if exchange not in needed:
+                await self.streams[exchange].stop()
+                del self.streams[exchange]
+                self._stall_open.discard(exchange)
 
     async def _flush_loop(self) -> None:
         interval = float(self.config.get("flush_interval_sec", default=2))
@@ -621,6 +1100,9 @@ class RuntimeHub:
                     "sum_sq": acc.sum_sq,
                     "trade_count": acc.trade_count,
                     "sell_base": acc.sell_base,
+                    "high": acc.high,
+                    "low": acc.low,
+                    "close": acc.close,
                 }
                 for exchange, symbol, minute, acc in rows
             ]
@@ -633,6 +1115,9 @@ class RuntimeHub:
                     "sum_sq": stmt.excluded.sum_sq,
                     "trade_count": stmt.excluded.trade_count,
                     "sell_base": stmt.excluded.sell_base,
+                    "high": stmt.excluded.high,
+                    "low": stmt.excluded.low,
+                    "close": stmt.excluded.close,
                 },
             )
             factory = get_session_factory()
@@ -640,7 +1125,9 @@ class RuntimeHub:
                 await session.execute(stmt)
                 await session.commit()
         keep = float(self.config.get("flow", "history_sec", default=90000))
-        self.book.prune(keep, time.time())
+        now = time.time()
+        self.book.prune(keep, now)
+        self.book.prune_tape(8 * 86400, now)
 
     async def _persist_states(self) -> None:
         values = []
@@ -670,33 +1157,96 @@ class RuntimeHub:
                     "trade_count": st.trade_count,
                 }
             )
-        if not values:
-            return
-        stmt = pg_insert(FlowState).values(values)
-        excluded = stmt.excluded
-        stmt = stmt.on_conflict_do_update(
-            index_elements=["watch_id", "tf", "scope"],
-            set_={
-                "state": excluded.state,
-                "entered_at": excluded.entered_at,
-                "r": excluded.r,
-                "z": excluded.z,
-                "confirm_count": excluded.confirm_count,
-                "pending_state": excluded.pending_state,
-                "marker_trade_ts": excluded.marker_trade_ts,
-                "last_eval_at": excluded.last_eval_at,
-                "last_alert_at": excluded.last_alert_at,
-                "prev_dir_state": excluded.prev_dir_state,
-                "prev_dir_sec": excluded.prev_dir_sec,
-                "delta_usd": excluded.delta_usd,
-                "vol_usd": excluded.vol_usd,
-                "trade_count": excluded.trade_count,
-            },
-        )
         factory = get_session_factory()
         async with factory() as session:
-            await session.execute(stmt)
+            if values:
+                stmt = pg_insert(FlowState).values(values)
+                excluded = stmt.excluded
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["watch_id", "tf", "scope"],
+                    set_={
+                        "state": excluded.state,
+                        "entered_at": excluded.entered_at,
+                        "r": excluded.r,
+                        "z": excluded.z,
+                        "confirm_count": excluded.confirm_count,
+                        "pending_state": excluded.pending_state,
+                        "marker_trade_ts": excluded.marker_trade_ts,
+                        "last_eval_at": excluded.last_eval_at,
+                        "last_alert_at": excluded.last_alert_at,
+                        "prev_dir_state": excluded.prev_dir_state,
+                        "prev_dir_sec": excluded.prev_dir_sec,
+                        "delta_usd": excluded.delta_usd,
+                        "vol_usd": excluded.vol_usd,
+                        "trade_count": excluded.trade_count,
+                    },
+                )
+                await session.execute(stmt)
+            await self._persist_series(session)
             await session.commit()
+
+    async def _persist_series(self, session) -> None:
+        series_values = []
+        for (watch_id, tf), series in self.series.items():
+            if watch_id not in self.watches:
+                continue
+            series_values.append(
+                {
+                    "watch_id": watch_id,
+                    "tf": tf,
+                    "direction": series.direction,
+                    "started_at": series.started_at,
+                    "last_signal_at": series.last_signal_at,
+                    "signals": series.signals,
+                    "start_price": series.start_price,
+                    "message_id": series.message_id,
+                    "message_at": series.message_at,
+                    "last_new_message_at": series.last_new_message_at,
+                    "prev_direction": series.prev_direction,
+                    "prev_sec": series.prev_sec,
+                    "prev_signals": series.prev_signals,
+                    "prev_price_pct": series.prev_price_pct,
+                }
+            )
+        if series_values:
+            stmt = pg_insert(SeriesRow).values(series_values)
+            excluded = stmt.excluded
+            await session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=["watch_id", "tf"],
+                    set_={column: getattr(excluded, column) for column in series_values[0] if column not in {"watch_id", "tf"}},
+                )
+            )
+        range_values = []
+        for (watch_id, tf), state in self.ranges.items():
+            if watch_id not in self.watches:
+                continue
+            watch = self.watches[watch_id]
+            range_values.append(
+                {
+                    "watch_id": watch_id,
+                    "tf": tf,
+                    "kind": state.kind,
+                    "started_at": state.started_at,
+                    "low": state.low,
+                    "high": state.high,
+                    "confirm_count": state.confirm_count,
+                    "pending": state.pending,
+                    "message_id": state.message_id,
+                    "message_at": state.message_at,
+                    "windows_seen": state.windows_seen,
+                    "price_ready": (watch.exchange, watch.symbol) in self._price_ready,
+                }
+            )
+        if range_values:
+            stmt = pg_insert(RangeRow).values(range_values)
+            excluded = stmt.excluded
+            await session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=["watch_id", "tf"],
+                    set_={column: getattr(excluded, column) for column in range_values[0] if column not in {"watch_id", "tf"}},
+                )
+            )
 
     async def _eval_loop(self) -> None:
         while True:
@@ -725,35 +1275,22 @@ class RuntimeHub:
     async def _check_stalls(self) -> None:
         stall = float(self.config.get("flow", "data_stall_sec", default=300))
         now = time.time()
-        for key, collector in list(self.streams.items()):
+        for exchange, collector in list(self.streams.items()):
             idle = now - collector.last_msg
-            exchange, _symbol = key
-            ids = self._watch_ids_for_stream(key)
+            ids = self._watch_ids_for_exchange(exchange)
             if not ids:
                 continue
-            if idle >= stall and key not in self._stall_open:
-                self._stall_open.add(key)
-                minutes = max(1, int(idle // 60))
-                await self._emit(
-                    {
-                        "type": "stall",
-                        "text": format_stall(ids, display_name(exchange), minutes),
-                        "silent": False,
-                        "priority": PRIO_COMBO,
-                        "idempotency_key": f"stall:{exchange}:{_symbol}:{int(collector.last_msg)}",
-                    }
+            if idle >= stall and exchange not in self._stall_open:
+                self._stall_open.add(exchange)
+                logger.warning(
+                    "no trades from %s for %s min, watches %s",
+                    exchange,
+                    max(1, int(idle // 60)),
+                    ids,
                 )
-            elif idle < 30 and key in self._stall_open:
-                self._stall_open.discard(key)
-                await self._emit(
-                    {
-                        "type": "restored",
-                        "text": format_restored(ids, display_name(exchange)),
-                        "silent": True,
-                        "priority": PRIO_BIG,
-                        "idempotency_key": f"restored:{exchange}:{_symbol}:{int(now)}",
-                    }
-                )
+            elif idle < 30 and exchange in self._stall_open:
+                self._stall_open.discard(exchange)
+                logger.info("trades from %s resumed", exchange)
 
     async def _emit_big(self, alert: dict) -> None:
         watch = self.watches.get(int(alert["watch_id"]))
@@ -845,7 +1382,133 @@ class RuntimeHub:
             row.timeframes = list(watch.timeframes)
             row.venues = list(watch.venues)
             row.muted_until = watch.muted_until
+            row.notify_events = dict(watch.events)
             await session.commit()
+
+    async def _backfill_prices(self, exchange: str, symbol: str) -> None:
+        adapter = self.adapters.get(exchange)
+        if adapter is None:
+            return
+        since = int((time.time() - 7 * 86400) * 1000)
+        stored = 0
+        try:
+            while since < int(time.time() * 1000):
+                candles = await adapter.fetch_ohlcv(symbol, "1m", since=since, limit=1000)
+                if not candles:
+                    break
+                for candle in candles:
+                    minute = int(candle.open_time.timestamp()) // 60 * 60
+                    self.book.note_price(exchange, symbol, minute, candle.high, candle.low, candle.close)
+                    stored += 1
+                nxt = int(candles[-1].open_time.timestamp() * 1000) + 60_000
+                if nxt <= since:
+                    break
+                since = nxt
+                if len(candles) < 1000:
+                    break
+        except Exception:
+            logger.exception("price backfill failed for %s %s", exchange, symbol)
+            return
+        if stored >= 24 * 60:
+            self._price_ready.add((exchange, symbol))
+            logger.info("price backfill %s %s minutes=%s", exchange, symbol, stored)
+
+    async def delta_report(self, coin: str, start: datetime, end: datetime) -> str:
+        coin = coin.upper().strip()
+        watches = [watch for watch in self.watches.values() if watch.coin == coin]
+        if not watches:
+            return "Наблюдение с таким тикером не найдено. Сначала /track."
+        venues = []
+        seen: set[tuple[str, str]] = set()
+        for watch in watches:
+            for pair in watch.pairs():
+                if pair not in seen:
+                    seen.add(pair)
+                    venues.append(pair)
+        if end <= start:
+            return "Конец диапазона должен быть позже начала."
+        factory = get_session_factory()
+        async with factory() as session:
+            rows = list(
+                (
+                    await session.execute(
+                        select(Bucket).where(
+                            Bucket.minute_start >= start,
+                            Bucket.minute_start < end,
+                        )
+                    )
+                ).scalars().all()
+            )
+        by_venue: dict[tuple[str, str], list] = defaultdict(list)
+        for row in rows:
+            key = (row.exchange, row.symbol)
+            if key in seen:
+                by_venue[key].append(row)
+        totals: dict[str, float] = defaultdict(float)
+        for (exchange, _symbol), items in by_venue.items():
+            totals[exchange] += sum(item.buy_usd + item.sell_usd for item in items)
+        if not totals:
+            return (
+                f"ДЕЛЬТА · {coin}\n"
+                "Данные: невозможна\n"
+                "За этот диапазон нет минутных агрегатов."
+            )
+        liquid = max(totals, key=lambda name: totals[name])
+        watch = next((item for item in watches if item.exchange == liquid), watches[0])
+        ex_rows = [row for row in by_venue.get((liquid, watch.symbol), [])]
+        if watch.exchange != liquid:
+            ex_rows = [row for (exchange, _symbol), items in by_venue.items() if exchange == liquid for row in items]
+        minutes = max(1, int((end - start).total_seconds() // 60))
+        covered = len({int(row.minute_start.timestamp()) // 60 for row in ex_rows if row.trade_count})
+        coverage = covered / minutes
+        missing_agg = False
+        for exchange, symbol in venues:
+            got = len({int(row.minute_start.timestamp()) // 60 for row in by_venue.get((exchange, symbol), []) if row.trade_count})
+            if got < covered:
+                missing_agg = True
+        if coverage <= 0:
+            quality = "невозможна"
+            note = "Покрытия нет."
+        elif coverage >= 0.995 and not missing_agg:
+            quality = "полные, покрытие 100%"
+            note = "Исключённых сделок без стороны агрессора не больше 1%."
+        else:
+            quality = f"неполные, покрытие {coverage * 100:.0f}%"
+            note = "Дельта посчитана только по покрытым минутам, пропущенные в сумму не входят."
+        buy = sum(row.buy_usd for row in ex_rows)
+        sell = sum(row.sell_usd for row in ex_rows)
+        vol = buy + sell
+        trades = sum(row.trade_count for row in ex_rows)
+        agg_buy = sum(row.buy_usd for items in by_venue.values() for row in items)
+        agg_sell = sum(row.sell_usd for items in by_venue.values() for row in items)
+        prices = [row for row in ex_rows if row.close]
+        prices.sort(key=lambda row: row.minute_start)
+        tz_name = _tz()
+        return format_delta_message(
+            coin=coin,
+            exchange_label=display_name(liquid),
+            watch_id=watch.id,
+            start_txt=start.astimezone(display_tz(tz_name)).strftime("%d.%m %H:%M"),
+            end_txt=end.astimezone(display_tz(tz_name)).strftime("%d.%m %H:%M"),
+            tz_name=tz_name,
+            step_txt="15m",
+            quality=quality,
+            note=note,
+            ex_delta=buy - sell,
+            ex_buy=buy,
+            ex_sell=sell,
+            ex_vol=vol,
+            ex_r=((buy - sell) / vol) if vol else 0.0,
+            ex_trades=trades,
+            agg_delta=agg_buy - agg_sell,
+            agg_vol=agg_buy + agg_sell,
+            agg_r=((agg_buy - agg_sell) / (agg_buy + agg_sell)) if agg_buy + agg_sell else 0.0,
+            agg_names=", ".join(display_name(name) for name in sorted(totals)),
+            price_from=prices[0].close if prices else None,
+            price_to=prices[-1].close if prices else None,
+            price_low=min((row.low or row.close or 0) for row in prices) if prices else None,
+            price_high=max((row.high or row.close or 0) for row in prices) if prices else None,
+        )
 
     def _need(self, watch_id: int) -> LiveWatch:
         watch = self.watches.get(watch_id)
@@ -857,6 +1520,12 @@ class RuntimeHub:
         for key in list(self.engine.scopes):
             if key[0] == watch_id:
                 self.engine.scopes.pop(key, None)
+        for key in list(self.series):
+            if key[0] == watch_id:
+                self.series.pop(key, None)
+        for key in list(self.ranges):
+            if key[0] == watch_id:
+                self.ranges.pop(key, None)
 
     def _full_watch_ids(self, exchange: str, symbol: str, *, include_muted: bool) -> list[int]:
         now = time.time()
@@ -870,12 +1539,11 @@ class RuntimeHub:
                 ids.append(watch.id)
         return ids
 
-    def _watch_ids_for_stream(self, key: tuple[str, str]) -> list[int]:
-        exchange, symbol = key
+    def _watch_ids_for_exchange(self, exchange: str) -> list[int]:
         return [
             w.id
             for w in self.watches.values()
-            if any(v["exchange"] == exchange and v["symbol"] == symbol for v in w.venues)
+            if any(v["exchange"] == exchange for v in w.venues)
         ]
 
     def _venues_of_coin(self, coin: str) -> list[tuple[str, str]]:
@@ -892,6 +1560,9 @@ class RuntimeHub:
 
 
 def _live_from_row(row: Watch) -> LiveWatch:
+    events = _normalize_events(row.notify_events)
+    if row.notify_events is None and row.pushover:
+        events["start_sell"] = True
     return LiveWatch(
         id=row.id,
         coin=row.coin,
@@ -899,12 +1570,28 @@ def _live_from_row(row: Watch) -> LiveWatch:
         symbol=row.symbol,
         deposit=row.deposit_tokens,
         mode=row.mode,
-        pushover=row.pushover,
+        pushover=_events_on(events),
         timeframes=list(row.timeframes or []),
         venues=list(row.venues or []),
         muted_until=row.muted_until,
         created_at=_as_utc(row.created_at) or _utcnow(),
+        events=events,
     )
+
+
+def _normalize_events(raw: dict | None) -> dict:
+    data = raw or {}
+    tfs = [tf for tf in data.get("event_tfs") or ["1h", "4h"] if tf in {"5m", "15m", "1h", "4h"}]
+    return {
+        "accumulation": bool(data.get("accumulation", True)),
+        "start_buy": bool(data.get("start_buy", False)),
+        "start_sell": bool(data.get("start_sell", False)),
+        "event_tfs": tfs or ["1h", "4h"],
+    }
+
+
+def _events_on(events: dict) -> bool:
+    return bool(events.get("accumulation") or events.get("start_buy") or events.get("start_sell"))
 
 
 def _scope_from_row(row: FlowState) -> ScopeState:

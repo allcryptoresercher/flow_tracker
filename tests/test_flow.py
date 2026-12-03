@@ -150,8 +150,8 @@ def test_flip_bypasses_cooldown_and_batch_merges_timeframes():
         agg_venues=[("binance", "SOL/USDT")],
         muted=False,
     )
-    assert evaluate_watch(engine, watch, now, PARAMS, stats_fn) == []
-    blocks = evaluate_watch(engine, watch, now + 1200, PARAMS, stats_fn)
+    assert evaluate_watch(engine, watch, now, PARAMS, stats_fn).alerts == []
+    blocks = evaluate_watch(engine, watch, now + 1200, PARAMS, stats_fn).alerts
     assert [b.tf for b in blocks] == ["15m", "1h"]
     text = format_state_message(
         coin="SOL",
@@ -187,7 +187,8 @@ def test_earlier_line_after_neutral():
     text = format_state_message(
         coin="SOL", exchange_label="Binance", watch_id=3, blocks=[block]
     )
-    assert "Ранее: BUYING 3 ч 20 мин" in text
+    assert "НАЧАЛО ПРОДАЖ" in text
+    assert "Ранее" not in text
     assert "−$18k" in text or "-$18k" in text
     assert fmt_usd(-18000, signed=True).endswith("$18k")
 
@@ -211,3 +212,50 @@ def test_duration_parser():
     assert parse_duration("1d") == 86400
     assert fmt_usd(9600) == "$9.6k"
     assert fmt_usd(41000) == "$41k"
+
+
+def test_series_edits_then_expires():
+    from app.analytics.series import EDIT, FLIP, Series, START, expire, open_series, plan
+
+    series = Series()
+    assert plan(series, "BUYING", 1000, 900, 900) == START
+    open_series(series, "BUYING", 1000, 2.5, 2.5)
+    series.message_id = 10
+    assert plan(series, "BUYING", 1300, 900, 900) == EDIT
+    assert plan(series, "SELLING", 1400, 900, 900) == FLIP
+    series = Series(direction="BUYING", last_signal_at=1000, started_at=1000, signals=3)
+    assert expire(series, 1000 + 8 * 900 + 1, 900)
+    assert series.direction is None
+
+
+def test_range_needs_two_confirms_and_blocks_on_er():
+    from app.analytics.range_regime import ENTER, RangeState, RangeView, step
+
+    view = RangeView(0.31, 3.4, 4, 0, 3.2, 6.1, 0.17, 1.36, 1.32, 1.34, True)
+    state = RangeState()
+    assert step(state, view, 100, []) is None
+    assert step(state, view, 200, []) == ENTER
+    trending = RangeView(0.31, 3.4, 4, 0, 2.9, 6.1, 0.99, 1.36, 1.32, 1.34, True)
+    blocked = RangeState()
+    assert step(blocked, trending, 100, []) is None
+    assert blocked.confirm_count == 0
+
+
+def test_deposit_sizes():
+    from app.utils.fmt import parse_track_input
+
+    assert parse_track_input("sol") == ("SOL", None)
+    assert parse_track_input("SOL 15к") == ("SOL", 15_000)
+    assert parse_track_input("SOL 15кк") == ("SOL", 15_000_000)
+    assert parse_track_input("SOL 15ккк") == ("SOL", 15_000_000_000)
+
+
+def test_log_line_hides_websocket_token():
+    from app.utils.reconnect import short_error
+
+    exc = RuntimeError(
+        "Connection to wss://ws-api-spot.kucoin.com/?token=secret-token&connectId=public timed out"
+    )
+    text = short_error(exc)
+    assert "secret-token" not in text
+    assert "wss://…" in text

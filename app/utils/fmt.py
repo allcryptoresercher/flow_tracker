@@ -111,6 +111,35 @@ def fmt_clock(dt: datetime, tz_name: str = "Europe/Vienna") -> str:
     return dt.astimezone(display_tz(tz_name)).strftime("%H:%M")
 
 
+def parse_track_input(text: str) -> tuple[str, float | None]:
+    """`SOL` or `SOL 15к` / `15кк` / `15ккк`."""
+    parts = text.replace("\u00a0", " ").split()
+    if not parts:
+        raise ValueError("empty")
+    coin = parts[0].upper().strip()
+    if not coin.isalnum():
+        raise ValueError("ticker")
+    if len(parts) == 1:
+        return coin, None
+    if len(parts) != 2:
+        raise ValueError("shape")
+    return coin, parse_size(parts[1])
+
+
+def parse_size(text: str) -> float:
+    raw = text.strip().lower().replace(" ", "").replace(",", ".")
+    mult = 1.0
+    for suffix, factor in (("ккк", 1e9), ("kkk", 1e9), ("кк", 1e6), ("kk", 1e6), ("к", 1e3), ("k", 1e3)):
+        if raw.endswith(suffix):
+            raw = raw[: -len(suffix)]
+            mult = factor
+            break
+    value = float(raw) * mult
+    if value < 0:
+        raise ValueError("negative")
+    return value
+
+
 def parse_amount(text: str) -> float:
     cleaned = text.strip().replace(" ", "").replace(",", ".")
     value = float(cleaned)
