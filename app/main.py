@@ -52,7 +52,7 @@ async def run() -> None:
     dp = create_dispatcher()
 
     outbox = init_outbox(
-        min_interval_sec=float(config.get("telegram", "min_interval_sec", default=1.5)),
+        min_interval_sec=float(config.get("telegram", "min_interval_sec", default=4.0)),
         max_queue=int(config.get("telegram", "max_queue", default=200)),
         send_timeout_sec=tg_timeout,
     )

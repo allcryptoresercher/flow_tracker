@@ -27,6 +27,12 @@ RIBBON_TFS: tuple[str, ...] = ("15m", "1h", "4h", "24h")
 LOUD_TFS: frozenset[str] = frozenset({"1h", "4h", "12h", "24h"})
 SERIES_GAP_WINDOWS = 8
 SERIES_MESSAGE_MAX_AGE = 24 * 60 * 60
+MIN_ALERT_DELTA_USD = 200.0
+
+
+def delta_notable(delta: float) -> bool:
+    """A notification needs a flow delta of at least $200 in either direction."""
+    return abs(float(delta)) >= MIN_ALERT_DELTA_USD
 
 NEUTRAL = "NEUTRAL"
 BUYING = "BUYING"

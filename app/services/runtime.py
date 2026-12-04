@@ -27,6 +27,7 @@ from app.analytics.flow import (
     TF_SEC,
     WatchEval,
     compute_imbalance,
+    delta_notable,
     evaluate_watch,
     is_alert_tf,
 )
@@ -39,6 +40,7 @@ from app.analytics.range_regime import (
     EXIT_UP,
     RangeState,
     RangeView,
+    accumulation_visible,
     efficiency,
     percentile,
     percentile_rank,
@@ -547,6 +549,9 @@ class RuntimeHub:
             else:
                 direction = block.ex.new
             series = self.series.setdefault((watch.id, block.tf), Series())
+            if series.direction is None or series.direction != direction:
+                if not delta_notable(block.ex.delta_usd):
+                    continue
             action = plan(series, direction, now, TF_SEC[block.tf], cooldown)
             if action == SKIP:
                 continue
@@ -622,10 +627,15 @@ class RuntimeHub:
         for block in blocks:
             series = self.series[(watch.id, block.tf)]
             touch(series, now)
+            delta_ex, _, _ = self.book.sum_since(watch.ex_pairs(), series.started_at)
+            if not delta_notable(delta_ex):
+                continue
             series.message_id = None
             series.message_at = now
             series.last_new_message_at = now
             tfs.append(block.tf)
+        if not tfs:
+            return
         text = self._continue_text(watch, tfs, now)
         await self._emit(
             {
@@ -680,14 +690,14 @@ class RuntimeHub:
             series = self.series[(watch.id, block.tf)]
             touch(series, now)
         rows = []
-        tfs = []
         for (watch_id, tf), series in self.series.items():
             if watch_id != watch.id or series.message_id != message_id or not series.direction:
                 continue
             if tf not in touched and tf not in watch.timeframes:
                 continue
-            tfs.append(tf)
             delta_ex, _, _ = self.book.sum_since(watch.ex_pairs(), series.started_at)
+            if not delta_notable(delta_ex):
+                continue
             delta_agg, _, _ = self.book.sum_since(watch.pairs(), series.started_at)
             last_price = self._last_price(watch)
             samples = self.book.range_pcts(watch.exchange, watch.symbol, TF_SEC[tf], now)
@@ -801,7 +811,22 @@ class RuntimeHub:
         agg = self.engine.scope(watch.id, tf, "agg")
         samples = self.book.range_pcts(watch.exchange, watch.symbol, TF_SEC[tf], now)
         loud = False
-        if event == ENTER:
+        if event in {ENTER, RANGE_EDIT}:
+            if event == ENTER:
+                delta = self.book.window(watch.ex_pairs(), now - TF_SEC[tf], now).delta_usd
+                agg_delta = self.book.window(watch.pairs(), now - TF_SEC[tf], now).delta_usd
+            else:
+                delta = self.book.sum_since(watch.ex_pairs(), state.started_at)[0]
+                agg_delta = self.book.sum_since(watch.pairs(), state.started_at)[0]
+            if not delta_notable(delta) or not accumulation_visible(state.kind, agg_delta):
+                if event == ENTER:
+                    state.kind = None
+                    state.pending = None
+                    state.confirm_count = 0
+                    state.low = 0.0
+                    state.high = 0.0
+                    state.message_id = None
+                return
             text = format_range_message(
                 kind=state.kind or ACCUMULATION,
                 coin=watch.coin,
@@ -814,12 +839,29 @@ class RuntimeHub:
                 rank_pct=percentile_rank(samples, view.range_pct),
                 r=view.r,
                 z=view.z,
-                delta=self.book.window(watch.ex_pairs(), now - TF_SEC[tf], now).delta_usd,
+                delta=delta,
                 parts=view.pos_parts if state.kind == ACCUMULATION else view.neg_parts,
                 agg_state=agg.state,
                 agg_r=agg.r,
+                agg_delta=agg_delta,
                 trend=trend,
             )
+            if event == RANGE_EDIT:
+                if not state.message_id:
+                    return
+                await self._emit(
+                    {
+                        "type": "range_edit",
+                        "watch_id": watch.id,
+                        "text": text,
+                        "silent": True,
+                        "priority": PRIO_BIG,
+                        "edit_message_id": state.message_id,
+                        "idempotency_key": f"redit:{watch.id}:{tf}:{int(now)}",
+                        "bind": {"watch_id": watch.id, "tfs": [tf], "slot": "range"},
+                    }
+                )
+                return
             if state.kind != ACCUMULATION and tf in LOUD_TFS:
                 loud = True
             if watch.events.get("accumulation") and state.kind == ACCUMULATION:
@@ -830,42 +872,14 @@ class RuntimeHub:
                     now,
                     priority=1,
                 )
-        elif event == RANGE_EDIT and state.message_id:
-            text = format_range_message(
-                kind=state.kind or ACCUMULATION,
-                coin=watch.coin,
-                exchange_label=label,
-                watch_id=watch.id,
-                tf=tf,
-                low=state.low,
-                high=state.high,
-                range_pct=view.range_pct,
-                rank_pct=percentile_rank(samples, view.range_pct),
-                r=view.r,
-                z=view.z,
-                delta=self.book.sum_since(watch.ex_pairs(), state.started_at)[0],
-                parts=view.pos_parts if state.kind == ACCUMULATION else view.neg_parts,
-                agg_state=agg.state,
-                agg_r=agg.r,
-                trend=trend,
-            )
-            await self._emit(
-                {
-                    "type": "range_edit",
-                    "watch_id": watch.id,
-                    "text": text,
-                    "silent": True,
-                    "priority": PRIO_BIG,
-                    "edit_message_id": state.message_id,
-                    "idempotency_key": f"redit:{watch.id}:{tf}:{int(now)}",
-                    "bind": {"watch_id": watch.id, "tfs": [tf], "slot": "range"},
-                }
-            )
-            return
         elif event in {EXIT_UP, EXIT_DOWN}:
             side = "up" if event == EXIT_UP else "down"
             delta_ex, _, _ = self.book.sum_since(watch.ex_pairs(), state.started_at)
             delta_agg, _, _ = self.book.sum_since(watch.pairs(), state.started_at)
+            if not delta_notable(delta_ex):
+                state.kind = None
+                state.message_id = None
+                return
             text = format_range_exit(
                 kind=state.kind or ACCUMULATION,
                 side=side,
@@ -1296,6 +1310,8 @@ class RuntimeHub:
         watch = self.watches.get(int(alert["watch_id"]))
         if watch is None or watch.mode != "full":
             return
+        if not delta_notable(float(alert["cost_usd"])):
+            return
         text = format_big_trade(
             side=alert["side"],
             cost=alert["cost_usd"],
@@ -1415,83 +1431,74 @@ class RuntimeHub:
 
     async def delta_report(self, coin: str, start: datetime, end: datetime) -> str:
         coin = coin.upper().strip()
-        watches = [watch for watch in self.watches.values() if watch.coin == coin]
-        if not watches:
-            return "Наблюдение с таким тикером не найдено. Сначала /track."
-        venues = []
-        seen: set[tuple[str, str]] = set()
-        for watch in watches:
-            for pair in watch.pairs():
-                if pair not in seen:
-                    seen.add(pair)
-                    venues.append(pair)
         if end <= start:
             return "Конец диапазона должен быть позже начала."
-        factory = get_session_factory()
-        async with factory() as session:
-            rows = list(
-                (
-                    await session.execute(
-                        select(Bucket).where(
-                            Bucket.minute_start >= start,
-                            Bucket.minute_start < end,
-                        )
-                    )
-                ).scalars().all()
-            )
-        by_venue: dict[tuple[str, str], list] = defaultdict(list)
-        for row in rows:
-            key = (row.exchange, row.symbol)
-            if key in seen:
-                by_venue[key].append(row)
-        totals: dict[str, float] = defaultdict(float)
-        for (exchange, _symbol), items in by_venue.items():
-            totals[exchange] += sum(item.buy_usd + item.sell_usd for item in items)
-        if not totals:
+        start_ms = int(start.timestamp() * 1000)
+        end_ms = int(end.timestamp() * 1000)
+        fetched: dict[str, dict] = {}
+        failed: list[str] = []
+        for name in ordered_enabled(list(self.adapters)):
+            adapter = self.adapters[name]
+            try:
+                await adapter.load_markets()
+                symbol = adapter.resolve_symbol(coin)
+            except Exception:
+                logger.exception("delta markets failed for %s", name)
+                failed.append(display_name(name))
+                continue
+            if not symbol:
+                continue
+            pack = await adapter.collect_trades(symbol, start_ms, end_ms)
+            if pack.get("error") and not pack.get("trades"):
+                failed.append(display_name(name))
+                continue
+            fetched[name] = pack
+        if not fetched:
+            names = ", ".join(failed) if failed else "включённые биржи"
             return (
                 f"ДЕЛЬТА · {coin}\n"
                 "Данные: невозможна\n"
-                "За этот диапазон нет минутных агрегатов."
+                f"Сделки за диапазон не получены: {names}."
             )
-        liquid = max(totals, key=lambda name: totals[name])
-        watch = next((item for item in watches if item.exchange == liquid), watches[0])
-        ex_rows = [row for row in by_venue.get((liquid, watch.symbol), [])]
-        if watch.exchange != liquid:
-            ex_rows = [row for (exchange, _symbol), items in by_venue.items() if exchange == liquid for row in items]
-        minutes = max(1, int((end - start).total_seconds() // 60))
-        covered = len({int(row.minute_start.timestamp()) // 60 for row in ex_rows if row.trade_count})
-        coverage = covered / minutes
-        missing_agg = False
-        for exchange, symbol in venues:
-            got = len({int(row.minute_start.timestamp()) // 60 for row in by_venue.get((exchange, symbol), []) if row.trade_count})
-            if got < covered:
-                missing_agg = True
-        if coverage <= 0:
-            quality = "невозможна"
-            note = "Покрытия нет."
-        elif coverage >= 0.995 and not missing_agg:
-            quality = "полные, покрытие 100%"
-            note = "Исключённых сделок без стороны агрессора не больше 1%."
-        else:
-            quality = f"неполные, покрытие {coverage * 100:.0f}%"
-            note = "Дельта посчитана только по покрытым минутам, пропущенные в сумму не входят."
-        buy = sum(row.buy_usd for row in ex_rows)
-        sell = sum(row.sell_usd for row in ex_rows)
+        liquid = max(fetched, key=lambda name: fetched[name]["buy"] + fetched[name]["sell"])
+        ex = fetched[liquid]
+        buy = float(ex["buy"])
+        sell = float(ex["sell"])
         vol = buy + sell
-        trades = sum(row.trade_count for row in ex_rows)
-        agg_buy = sum(row.buy_usd for items in by_venue.values() for row in items)
-        agg_sell = sum(row.sell_usd for items in by_venue.values() for row in items)
-        prices = [row for row in ex_rows if row.close]
-        prices.sort(key=lambda row: row.minute_start)
+        agg_buy = sum(float(item["buy"]) for item in fetched.values())
+        agg_sell = sum(float(item["sell"]) for item in fetched.values())
+        agg_vol = agg_buy + agg_sell
+        unknown = sum(int(item["unknown"]) for item in fetched.values())
+        seen = sum(int(item["trades"]) + int(item["unknown"]) for item in fetched.values())
+        gaps = [display_name(name) for name, item in fetched.items() if not item["covered_start"]]
+        short = [display_name(name) for name, item in fetched.items() if item.get("truncated")]
+        notes: list[str] = []
+        if unknown and (not seen or unknown / seen > 0.01):
+            notes.append("Сделок без стороны агрессора больше 1%, они в сумму не входят.")
+        if gaps:
+            notes.append(
+                "История сделок не доходит до начала диапазона: " + ", ".join(gaps) + "."
+            )
+        if short:
+            notes.append("Выгрузка оборвана лимитом страниц: " + ", ".join(short) + ".")
+        if failed:
+            notes.append("Не ответили: " + ", ".join(failed) + ".")
+        full = not notes
+        if full:
+            quality = "полные, покрытие 100%"
+            note = "Сделки выгружены с бирж. Исключённых сделок без стороны агрессора не больше 1%."
+        else:
+            quality = "неполные"
+            note = " ".join(notes) + " В сумму входят только полученные сделки."
         tz_name = _tz()
         return format_delta_message(
             coin=coin,
             exchange_label=display_name(liquid),
-            watch_id=watch.id,
+            watch_id=None,
             start_txt=start.astimezone(display_tz(tz_name)).strftime("%d.%m %H:%M"),
             end_txt=end.astimezone(display_tz(tz_name)).strftime("%d.%m %H:%M"),
             tz_name=tz_name,
-            step_txt="15m",
+            step_txt="источник: биржи",
             quality=quality,
             note=note,
             ex_delta=buy - sell,
@@ -1499,15 +1506,15 @@ class RuntimeHub:
             ex_sell=sell,
             ex_vol=vol,
             ex_r=((buy - sell) / vol) if vol else 0.0,
-            ex_trades=trades,
+            ex_trades=int(ex["trades"]),
             agg_delta=agg_buy - agg_sell,
-            agg_vol=agg_buy + agg_sell,
-            agg_r=((agg_buy - agg_sell) / (agg_buy + agg_sell)) if agg_buy + agg_sell else 0.0,
-            agg_names=", ".join(display_name(name) for name in sorted(totals)),
-            price_from=prices[0].close if prices else None,
-            price_to=prices[-1].close if prices else None,
-            price_low=min((row.low or row.close or 0) for row in prices) if prices else None,
-            price_high=max((row.high or row.close or 0) for row in prices) if prices else None,
+            agg_vol=agg_vol,
+            agg_r=((agg_buy - agg_sell) / agg_vol) if agg_vol else 0.0,
+            agg_names=", ".join(display_name(name) for name in sorted(fetched)),
+            price_from=ex["first_price"],
+            price_to=ex["last_price"],
+            price_low=ex["low"],
+            price_high=ex["high"],
         )
 
     def _need(self, watch_id: int) -> LiveWatch:

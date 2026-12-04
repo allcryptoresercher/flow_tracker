@@ -23,6 +23,8 @@ PRIO_OTHER = 5
 _SEND_TIMEOUT_SEC = 35.0
 _NETWORK_BACKOFF_BASE = 8.0
 _NETWORK_BACKOFF_MAX = 45.0  # keep short — long mutes silently kill all alerts
+_MIN_INTERVAL_FLOOR = 4.0
+_MAX_PER_MINUTE = 8
 
 
 @dataclass(order=True)
@@ -54,7 +56,7 @@ class TelegramOutbox:
         max_queue: int = 200,
         send_timeout_sec: float = _SEND_TIMEOUT_SEC,
     ) -> None:
-        self.min_interval_sec = min_interval_sec
+        self.min_interval_sec = max(_MIN_INTERVAL_FLOOR, float(min_interval_sec))
         self.max_queue = max_queue
         self.send_timeout_sec = float(send_timeout_sec)
         self._queue: asyncio.PriorityQueue[_QueuedMessage] = asyncio.PriorityQueue()
@@ -68,6 +70,10 @@ class TelegramOutbox:
         self._dropped = 0
         self._sent = 0
         self._network_backoff = _NETWORK_BACKOFF_BASE
+        self._pending_edits: dict[tuple[int, int], _QueuedMessage] = {}
+        self._edit_lock = asyncio.Lock()
+        self._slot_lock = asyncio.Lock()
+        self._sent_marks: list[float] = []
 
     @property
     def blocked_until(self) -> float:
@@ -182,6 +188,30 @@ class TelegramOutbox:
                 return False
             # High-priority: still enqueue (queue may grow a bit)
 
+        if edit_message_id:
+            key = (chat_id, int(edit_message_id))
+            async with self._edit_lock:
+                pending = self._pending_edits.get(key)
+                if pending is not None:
+                    pending.text = text
+                    pending.kwargs = dict(kwargs)
+                    pending.on_sent = on_sent
+                    return True
+                self._seq += 1
+                item = _QueuedMessage(
+                    priority=priority,
+                    seq=self._seq,
+                    bot=bot,
+                    chat_id=chat_id,
+                    text=text,
+                    kwargs=dict(kwargs),
+                    edit_message_id=int(edit_message_id),
+                    on_sent=on_sent,
+                )
+                self._pending_edits[key] = item
+            await self._queue.put(item)
+            return True
+
         self._seq += 1
         await self._queue.put(
             _QueuedMessage(
@@ -191,20 +221,21 @@ class TelegramOutbox:
                 chat_id=chat_id,
                 text=text,
                 kwargs=dict(kwargs),
-                edit_message_id=edit_message_id,
+                edit_message_id=None,
                 on_sent=on_sent,
             )
         )
         return True
 
     async def send_now_safe(self, bot: Bot, chat_id: int, text: str, **kwargs: Any) -> bool:
-        """Immediate send for command replies. Honours flood pause only."""
+        """Immediate send for command replies. Honours flood pause and the rate cap."""
         if self.is_flood_blocked():
             logger.warning(
                 "Cannot reply: Telegram flood pause %ss remaining",
                 self.flood_seconds_remaining(),
             )
             return False
+        await self._wait_slot()
         try:
             await asyncio.wait_for(
                 bot.send_message(chat_id, text, **kwargs),
@@ -242,6 +273,40 @@ class TelegramOutbox:
         if item.on_sent is not None and msg is not None:
             await item.on_sent(int(msg.message_id))
 
+    async def _release_edit(self, item: _QueuedMessage) -> None:
+        if not item.edit_message_id:
+            return
+        key = (item.chat_id, item.edit_message_id)
+        async with self._edit_lock:
+            if self._pending_edits.get(key) is item:
+                self._pending_edits.pop(key, None)
+
+    async def _requeue(self, item: _QueuedMessage) -> None:
+        if item.edit_message_id:
+            key = (item.chat_id, item.edit_message_id)
+            async with self._edit_lock:
+                newer = self._pending_edits.get(key)
+                if newer is not None and newer is not item:
+                    return
+                self._pending_edits[key] = item
+        await self._queue.put(item)
+
+    async def _wait_slot(self) -> None:
+        """Keep the chat under 8 calls a minute and at least 4 seconds apart."""
+        async with self._slot_lock:
+            while not self._stop.is_set():
+                now = time.time()
+                self._sent_marks = [stamp for stamp in self._sent_marks if now - stamp < 60.0]
+                gap = 0.0
+                if self._sent_marks:
+                    gap = self.min_interval_sec - (now - self._sent_marks[-1])
+                if len(self._sent_marks) >= _MAX_PER_MINUTE:
+                    gap = max(gap, 60.0 - (now - self._sent_marks[0]) + 0.05)
+                if gap <= 0:
+                    self._sent_marks.append(now)
+                    return
+                await asyncio.sleep(min(gap, 5.0))
+
     async def _worker(self) -> None:
         logger.info(
             "Telegram outbox started (min_interval=%.1fs, max_queue=%s, send_timeout=%.0fs)",
@@ -265,12 +330,15 @@ class TelegramOutbox:
                 if self.is_flood_blocked() and self.flood_seconds_remaining() > 120:
                     if item.priority >= PRIO_CD:
                         self._drop("flood_worker", priority=item.priority)
+                        await self._release_edit(item)
                         continue
                 await asyncio.sleep(min(remaining, 15.0))
                 if time.time() < max(self._flood_until, self._network_until):
-                    await self._queue.put(item)
+                    await self._requeue(item)
                     continue
 
+            await self._wait_slot()
+            await self._release_edit(item)
             try:
                 await asyncio.wait_for(self._emit(item), timeout=self.send_timeout_sec)
                 self.note_success()
@@ -289,7 +357,7 @@ class TelegramOutbox:
                 if float(exc.retry_after) <= 180 and item.priority <= PRIO_BIG:
                     item.attempts += 1
                     if item.attempts <= 3:
-                        await self._queue.put(item)
+                        await self._requeue(item)
             except (TelegramNetworkError, asyncio.TimeoutError) as exc:
                 self.note_network_error()
                 logger.warning(
@@ -300,15 +368,13 @@ class TelegramOutbox:
                 if item.priority <= PRIO_RSI:
                     item.attempts += 1
                     if item.attempts <= 4:
-                        await self._queue.put(item)
+                        await self._requeue(item)
                     else:
                         self._drop("net_retries_exhausted", priority=item.priority)
                 else:
                     self._drop("net_cd", priority=item.priority)
             except Exception as exc:
                 logger.warning("Telegram outbox send failed: %s", exc)
-
-            await asyncio.sleep(self.min_interval_sec)
 
 
 _outbox: TelegramOutbox | None = None

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.analytics.flow import MIN_ALERT_DELTA_USD
+
 ACCUMULATION = "accumulation"
 DISTRIBUTION = "distribution"
 
@@ -53,6 +55,11 @@ class RangeState:
     message_id: int | None = None
     message_at: float = 0.0
     windows_seen: int = 0
+
+
+def accumulation_visible(kind: str | None, agg_delta: float) -> bool:
+    """Accumulation is announced only when the aggregate delta is at least $200."""
+    return kind != ACCUMULATION or agg_delta >= MIN_ALERT_DELTA_USD
 
 
 def candidate(view: RangeView) -> str | None:

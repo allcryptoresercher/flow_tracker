@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 
@@ -33,6 +34,14 @@ def _ms_to_dt(ms: int | float | None) -> datetime:
     if ms is None:
         return datetime.now(timezone.utc)
     return datetime.fromtimestamp(float(ms) / 1000.0, tz=timezone.utc)
+
+
+def side_known(trade: dict[str, Any]) -> bool:
+    side = trade.get("side")
+    if side in ("buy", "sell"):
+        return True
+    info = trade.get("info") or {}
+    return any(key in info for key in ("m", "isBuyerMaker", "buyerIsMaker"))
 
 
 def normalize_side(trade: dict[str, Any]) -> Side:
@@ -193,6 +202,89 @@ class CcxtExchangeAdapter:
             )
             return []
         return [self._to_normalized_trade(t, symbol) for t in rows]
+
+    async def collect_trades(self, symbol: str, start_ms: int, end_ms: int) -> dict[str, Any]:
+        """Trades in [start_ms, end_ms) taken straight from the exchange."""
+        await self.load_markets()
+        buy = sell = 0.0
+        known = unknown = 0
+        earliest: int | None = None
+        latest: int | None = None
+        first_price = last_price = high = low = None
+        covered_start = False
+        truncated = False
+        since = start_ms
+        try:
+            for page in range(60):
+                if since >= end_ms:
+                    break
+                rows = await self._exchange.fetch_trades(symbol, since=since, limit=1000)
+                if not rows:
+                    if page == 0:
+                        covered_start = True
+                    break
+                rows.sort(key=lambda row: int(row.get("timestamp") or 0))
+                if page == 0:
+                    first_ms = int(rows[0].get("timestamp") or 0)
+                    covered_start = first_ms <= start_ms + 120_000
+                last_ms = int(rows[-1].get("timestamp") or 0)
+                for raw in rows:
+                    ts = int(raw.get("timestamp") or 0)
+                    if ts < start_ms or ts >= end_ms:
+                        continue
+                    price = float(raw.get("price") or 0)
+                    amount = float(raw.get("amount") or 0)
+                    cost = float(raw["cost"]) if raw.get("cost") is not None else price * amount
+                    if not side_known(raw):
+                        unknown += 1
+                        continue
+                    if normalize_side(raw) == "sell":
+                        sell += cost
+                    else:
+                        buy += cost
+                    known += 1
+                    if earliest is None or ts < earliest:
+                        earliest = ts
+                        first_price = price
+                    if latest is None or ts >= latest:
+                        latest = ts
+                        last_price = price
+                    if price > 0:
+                        high = price if high is None else max(high, price)
+                        low = price if low is None else min(low, price)
+                if last_ms <= since or len(rows) < 1000:
+                    break
+                since = last_ms + 1
+                await asyncio.sleep(0.15)
+            else:
+                truncated = since < end_ms
+        except Exception as exc:
+            return {
+                "buy": buy,
+                "sell": sell,
+                "trades": known,
+                "unknown": unknown,
+                "covered_start": False,
+                "truncated": truncated,
+                "first_price": first_price,
+                "last_price": last_price,
+                "low": low,
+                "high": high,
+                "error": str(exc),
+            }
+        return {
+            "buy": buy,
+            "sell": sell,
+            "trades": known,
+            "unknown": unknown,
+            "covered_start": covered_start,
+            "truncated": truncated,
+            "first_price": first_price,
+            "last_price": last_price,
+            "low": low,
+            "high": high,
+            "error": None,
+        }
 
     async def fetch_quote_volume(self, symbol: str) -> float | None:
         from app.utils.logging import format_exc_detail, warn_throttled

@@ -312,7 +312,7 @@ Flow Tracker следит за спотовым потоком и пишет, к
 /watches — все наблюдения одним сообщением
 /status — состояние тренда по таймфреймам
 /edit — таймфреймы, режим, Pushover и удаление
-/delta — дельта за выбранный интервал
+/delta — дельта за интервал, сделки запрашиваются у бирж напрямую
 /help — эта справка
 
 По умолчанию включены 15m, 1h, 4h, 12h и 24h. Таймфрейм 5m включается в /edit.
@@ -403,6 +403,7 @@ def format_range_message(
     parts: int,
     agg_state: str,
     agg_r: float,
+    agg_delta: float,
     trend: str | None,
 ) -> str:
     if kind == "distribution":
@@ -417,7 +418,7 @@ def format_range_message(
             f"Поток {tf}: r = {fmt_r(r)} · z = {fmt_z(z)} · Δ {fmt_usd(delta, signed=True)} · "
             f"{part_word} в {parts} из 4 подокон"
         ),
-        f"Сводно: {agg_state} · r = {fmt_r(agg_r)}",
+        f"Сводно: {agg_state} · r = {fmt_r(agg_r)} · Δ {fmt_usd(agg_delta, signed=True)}",
     ]
     if trend:
         lines.append(trend)
@@ -508,7 +509,7 @@ def format_delta_message(
     ident = f" · #{watch_id}" if watch_id is not None else ""
     lines = [
         f"ДЕЛЬТА · {coin} · {exchange_label}{ident}",
-        f"Диапазон: {start_txt} — {end_txt} ({tz_name}) · шаг {step_txt}",
+        f"Диапазон: {start_txt} — {end_txt} ({tz_name}) · {step_txt}",
         f"Данные: {quality}",
         note,
         (

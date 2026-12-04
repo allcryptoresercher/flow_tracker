@@ -250,6 +250,40 @@ def test_deposit_sizes():
     assert parse_track_input("SOL 15ккк") == ("SOL", 15_000_000_000)
 
 
+def test_accumulation_needs_aggregate_delta_of_200():
+    from app.analytics.flow import delta_notable
+    from app.analytics.range_regime import ACCUMULATION, DISTRIBUTION, accumulation_visible
+    from app.bot.formatters import format_range_message
+
+    assert delta_notable(200) is True
+    assert delta_notable(-200) is True
+    assert delta_notable(199.99) is False
+    assert accumulation_visible(ACCUMULATION, 200) is True
+    assert accumulation_visible(ACCUMULATION, 199) is False
+    assert accumulation_visible(ACCUMULATION, -1) is False
+    assert accumulation_visible(DISTRIBUTION, -500) is True
+    text = format_range_message(
+        kind=ACCUMULATION,
+        coin="H",
+        exchange_label="Gate",
+        watch_id=21,
+        tf="1h",
+        low=0.1,
+        high=0.11,
+        range_pct=3.2,
+        rank_pct=20,
+        r=0.2,
+        z=2.4,
+        delta=1000,
+        parts=3,
+        agg_state="BUYING",
+        agg_r=0.11,
+        agg_delta=800,
+        trend=None,
+    )
+    assert "Сводно: BUYING · r = +0.11 · Δ +$800" in text
+
+
 def test_log_line_hides_websocket_token():
     from app.utils.reconnect import short_error
 
