@@ -316,7 +316,7 @@ async def cmd_status(message: Message, state: FSMContext, command: CommandObject
         await _answer_status(message, command.args)
         return
     await state.set_state(PickSG.status)
-    await message.answer("Номер наблюдения, например 4")
+    await message.answer("Введите номер наблюдения")
 
 
 @router.message(PickSG.status, F.text)
@@ -330,7 +330,7 @@ async def on_status_id(message: Message, state: FSMContext) -> None:
 async def _answer_status(message: Message, raw: str) -> None:
     try:
         watch_id = int(raw.strip().lstrip("#").split()[0])
-        text = get_hub().status_text(watch_id)
+        text = await get_hub().status_text(watch_id)
     except Exception as exc:
         await message.answer(str(exc) or "Нужен номер наблюдения")
         return

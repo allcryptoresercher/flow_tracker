@@ -250,6 +250,24 @@ def test_deposit_sizes():
     assert parse_track_input("SOL 15ккк") == ("SOL", 15_000_000_000)
 
 
+def test_pushover_names_ticker_watch_and_both_deltas():
+    from app.bot.formatters import format_pushover
+    from app.utils.fmt import fmt_price_move
+
+    title, text = format_pushover(
+        coin="PLAY",
+        watch_id=6,
+        exchange_label="MEXC",
+        event="НАКОПЛЕНИЕ",
+        tf="1h",
+        ex_delta=200,
+        agg_delta=615,
+    )
+    assert title == "PLAY · #6 · MEXC · НАКОПЛЕНИЕ"
+    assert "MEXC: Δ +$200 · сводно Δ +$615" in text
+    assert fmt_price_move(1.0, 1.1) == "цена 1 → 1.1 (+10%)"
+
+
 def test_accumulation_needs_aggregate_delta_of_200():
     from app.analytics.flow import delta_notable
     from app.analytics.range_regime import ACCUMULATION, DISTRIBUTION, accumulation_visible

@@ -8,7 +8,7 @@
 # flow:
 #   r_enter, r_exit, z_min, z_exit, confirmations
 #   alert_cooldown_sec, default_timeframes, pushover_cooldown_sec
-#   data_stall_sec, max_watches, history_sec
+#   data_stall_sec, history_sec
 # big:
 #   window_minutes, k_multiplier, aggregate_ms, floor_usd
 #   min_samples, most_liquid_cache_sec, summary_minutes

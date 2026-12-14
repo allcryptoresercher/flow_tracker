@@ -185,13 +185,21 @@ def format_big_trade(
     )
 
 
-def format_pushover(coin: str, exchange_label: str, block: NotifyBlock) -> tuple[str, str]:
-    snap = block.ex if block.ex.changed and block.ex.new == "SELLING" else block.agg
-    title = f"{coin} · {exchange_label} · НАЧАЛО ПРОДАЖ"
+def format_pushover(
+    *,
+    coin: str,
+    watch_id: int,
+    exchange_label: str,
+    event: str,
+    tf: str,
+    ex_delta: float,
+    agg_delta: float,
+) -> tuple[str, str]:
+    title = f"{coin} · #{watch_id} · {exchange_label} · {event}"
     text = (
-        f"{block.tf} {snap.old} → {snap.new} · r {fmt_r(snap.r)} · "
-        f"Δ {fmt_usd(block.ex.delta_usd, signed=True)} "
-        f"(сводно {fmt_usd(block.agg.delta_usd, signed=True)})"
+        f"{tf}\n"
+        f"{exchange_label}: Δ {fmt_usd(ex_delta, signed=True)} · "
+        f"сводно Δ {fmt_usd(agg_delta, signed=True)}"
     )
     return title, text
 
@@ -310,7 +318,7 @@ Flow Tracker следит за спотовым потоком и пишет, к
 
 /track — монета, депозит и биржа наблюдения
 /watches — все наблюдения одним сообщением
-/status — состояние тренда по таймфреймам
+/status — бот спросит номер и пришлёт состояние наблюдения
 /edit — таймфреймы, режим, Pushover и удаление
 /delta — дельта за интервал, сделки запрашиваются у бирж напрямую
 /help — эта справка

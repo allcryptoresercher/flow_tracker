@@ -45,6 +45,16 @@ def fmt_z(value: float) -> str:
     return f"{value:.1f}"
 
 
+def fmt_price_move(first: float, last: float) -> str | None:
+    if first <= 0 or last <= 0:
+        return None
+    move = (last - first) / first * 100.0
+    sign = "+" if move > 0 else "−" if move < 0 else ""
+    near_int = abs(move - round(move)) < 0.05
+    body = f"{abs(move):.0f}" if abs(move) >= 10 or near_int else f"{abs(move):.1f}"
+    return f"цена {fmt_price(first)} → {fmt_price(last)} ({sign}{body}%)"
+
+
 def fmt_price(value: float) -> str:
     if value >= 100:
         return f"{value:.2f}"

@@ -8,7 +8,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
@@ -88,7 +88,7 @@ from app.utils.fmt import (
     display_tz,
     fmt_clock,
     fmt_duration,
-    fmt_price,
+    fmt_price_move,
     fmt_r,
     fmt_tokens,
     fmt_usd,
@@ -250,10 +250,7 @@ class RuntimeHub:
         if chosen is None:
             raise ValueError("Биржа недоступна для этой монеты")
         notify = _normalize_events(events)
-        limit = int(self.config.get("flow", "max_watches", default=50))
         async with self._lock:
-            if len(self.watches) >= limit:
-                raise ValueError(f"Лимит наблюдений: {limit}")
             if any(w.coin == coin and w.exchange == exchange for w in self.watches.values()):
                 raise ValueError(f"{coin} на {display_name(exchange)} уже отслеживается")
             tfs = [tf for tf in self.config.default_timeframes() if tf in ALL_TFS]
@@ -303,14 +300,20 @@ class RuntimeHub:
         ]
         return "\n".join(lines)
 
-    def status_text(self, watch_id: int) -> str:
+    async def status_text(self, watch_id: int) -> str:
         watch = self.watches.get(watch_id)
         if watch is None:
             raise ValueError("Наблюдение не найдено")
         now = time.time()
         label = display_name(watch.exchange)
+        names: list[str] = []
+        for venue in watch.venues:
+            venue_label = str(venue.get("label") or display_name(str(venue["exchange"])))
+            if venue_label not in names:
+                names.append(venue_label)
         lines = [
             f"#{watch.id} · {watch.coin} · {label}",
+            "Сводно: " + ", ".join(names) if names else "Сводно: " + label,
             self._trend_line(watch, now),
         ]
         for tf in [item for item in ALL_TFS if item in watch.timeframes]:
@@ -326,13 +329,73 @@ class RuntimeHub:
             if now < watch.created_ts + window:
                 lines.append(f"{head} · прогрев")
                 continue
+            move = self._price_move(watch, now - window, now)
+            if move:
+                head = f"{head} · {move}"
             ex_delta, _, _ = self.book.sum_since(watch.ex_pairs(), now - window)
             agg_delta, _, _ = self.book.sum_since(watch.pairs(), now - window)
             lines.append(
                 f"{head}\n  {label}: Δ {fmt_usd(ex_delta, signed=True)} · "
                 f"сводно Δ {fmt_usd(agg_delta, signed=True)}"
             )
+        added = _as_utc(watch.created_at)
+        stamp = added.astimezone(display_tz(_tz())).strftime("%d.%m.%Y %H:%M") if added else ""
+        life_price = self._price_move(watch, watch.created_ts, now)
+        since = f"С {stamp}" if stamp else "С момента добавления"
+        if life_price:
+            since += f" · {life_price}"
+        ex_life, agg_life = await self._flow_since(watch)
+        lines.append(since)
+        lines.append(
+            f"{label}: Δ {fmt_usd(ex_life, signed=True)} · "
+            f"сводно Δ {fmt_usd(agg_life, signed=True)}"
+        )
         return "\n".join(lines)
+
+    def _price_move(self, watch: LiveWatch, start: float, end: float) -> str | None:
+        bar = self.book.ohlc(watch.exchange, watch.symbol, start, end)
+        if bar is None:
+            return None
+        return fmt_price_move(bar[2], bar[3])
+
+    async def _flow_since(self, watch: LiveWatch) -> tuple[float, float]:
+        created = _as_utc(watch.created_at)
+        pairs = watch.pairs()
+        if created is None or not pairs:
+            ex_delta, _, _ = self.book.sum_since(watch.ex_pairs(), watch.created_ts)
+            agg_delta, _, _ = self.book.sum_since(watch.pairs(), watch.created_ts)
+            return ex_delta, agg_delta
+        conds = [and_(Bucket.exchange == ex, Bucket.symbol == sym) for ex, sym in pairs]
+        try:
+            factory = get_session_factory()
+            async with factory() as session:
+                rows = (
+                    await session.execute(
+                        select(
+                            Bucket.exchange,
+                            Bucket.symbol,
+                            func.sum(Bucket.buy_usd),
+                            func.sum(Bucket.sell_usd),
+                        )
+                        .where(Bucket.minute_start >= created, or_(*conds))
+                        .group_by(Bucket.exchange, Bucket.symbol)
+                    )
+                ).all()
+        except Exception:
+            logger.exception("status lifetime delta failed for watch %s", watch.id)
+            ex_delta, _, _ = self.book.sum_since(watch.ex_pairs(), watch.created_ts)
+            agg_delta, _, _ = self.book.sum_since(watch.pairs(), watch.created_ts)
+            return ex_delta, agg_delta
+        ex_buy = ex_sell = agg_buy = agg_sell = 0.0
+        for exchange, symbol, buy, sell in rows:
+            buy_usd = float(buy or 0)
+            sell_usd = float(sell or 0)
+            agg_buy += buy_usd
+            agg_sell += sell_usd
+            if exchange == watch.exchange and symbol == watch.symbol:
+                ex_buy += buy_usd
+                ex_sell += sell_usd
+        return ex_buy - ex_sell, agg_buy - agg_sell
 
     async def delete_watch(self, watch_id: int) -> str:
         async with self._lock:
@@ -865,13 +928,16 @@ class RuntimeHub:
             if state.kind != ACCUMULATION and tf in LOUD_TFS:
                 loud = True
             if watch.events.get("accumulation") and state.kind == ACCUMULATION:
-                await self._pushover(
-                    watch,
-                    f"{watch.coin} · {label} · НАКОПЛЕНИЕ",
-                    f"{tf} {fmt_price(state.low)}–{fmt_price(state.high)}",
-                    now,
-                    priority=1,
+                title, body = format_pushover(
+                    coin=watch.coin,
+                    watch_id=watch.id,
+                    exchange_label=label,
+                    event="НАКОПЛЕНИЕ",
+                    tf=tf,
+                    ex_delta=delta,
+                    agg_delta=agg_delta,
                 )
+                await self._pushover(watch, title, body, now, priority=1)
         elif event in {EXIT_UP, EXIT_DOWN}:
             side = "up" if event == EXIT_UP else "down"
             delta_ex, _, _ = self.book.sum_since(watch.ex_pairs(), state.started_at)
@@ -961,7 +1027,21 @@ class RuntimeHub:
             return
         if block.kind.startswith("continue"):
             return
-        title, body = format_pushover(watch.coin, display_name(watch.exchange), block)
+        event = {
+            "start_sell": "НАЧАЛО ПРОДАЖ",
+            "flip_sell": "РАЗВОРОТ В ПРОДАЖИ",
+            "start_buy": "НАЧАЛО ПОКУПОК",
+            "flip_buy": "РАЗВОРОТ В ПОКУПКИ",
+        }.get(block.kind, "НАЧАЛО ПРОДАЖ" if direction == SELLING else "НАЧАЛО ПОКУПОК")
+        title, body = format_pushover(
+            coin=watch.coin,
+            watch_id=watch.id,
+            exchange_label=display_name(watch.exchange),
+            event=event,
+            tf=block.tf,
+            ex_delta=block.ex.delta_usd,
+            agg_delta=block.agg.delta_usd,
+        )
         await self._pushover(watch, title, body, now, priority=0)
 
     async def _pushover(self, watch: LiveWatch, title: str, body: str, now: float, *, priority: int) -> None:
